@@ -14,6 +14,7 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 - 紅色呼吸燈浮動視窗，顯示錄音時間、第幾段、已轉寫幾段
 - 中英混合自動偵測，也可固定繁中、簡中、英文、日文
 - 常駐系統匣，可設定開機自動啟動
+- 錄 LINE 電腦版等網路通話：音源選「通話」同時錄麥克風與電腦聲音，自動標出「我 / 對方」，設定金鑰後由 Gemini 或 Claude 整理成會議記錄（摘要、決議、待辦）
 - 浮動視窗不搶輸入焦點，游標仍留在原本的輸入框
 
 ## 系統需求
@@ -45,8 +46,9 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 | `recordings\` | 每次錄音一個資料夾：`part_001.wav`/`.txt`…、`transcript.txt` |
 | `settings.json` | 記住分段長度等設定 |
 | `USER_GUIDE.md` | 使用手冊 |
-| `CHANGELOG.md` | 更新紀錄（目前版本 0.4.2） |
+| `CHANGELOG.md` | 更新紀錄（目前版本 0.5.1） |
 | `SKILL.md` | 給 Claude 的維護說明 |
+| `tools\` | 評估用的測試程式（見下方「測試工具」），不影響主程式 |
 
 ## 可調整的設定
 
@@ -62,6 +64,21 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 | `SPEECH_RMS` | `0.006` | 低於此音量視為安靜（用來找切段點） |
 | `DEFAULT_LANG` | `auto` | 預設辨識語言 |
 
+## 測試工具
+
+`tools\` 裡是評估「更快出字」的測試程式，主程式沒有用到。在專案資料夾用 PowerShell 執行：
+
+| 指令 | 用途 |
+|---|---|
+| `.venv\Scripts\python.exe tools\test_streaming_asr.py mic` | 對著麥克風講 30 秒，用 sherpa-onnx 串流模型邊講邊出字（離線，聲音不外傳）。`mic 60` 改成 60 秒 |
+| `.venv\Scripts\python.exe tools\test_streaming_asr.py list` | 列出最近的錄音 |
+| `.venv\Scripts\python.exe tools\test_streaming_asr.py 2026-11-28_084949 paraformer` | 用舊錄音模擬即時辨識，並和 Whisper 逐字稿對照（`zipformer` 可換另一個模型） |
+| `.venv\Scripts\python.exe tools\test_gemini_asr.py 錄音.wav` | 每 10 秒一片送 Gemini 轉寫，量延遲。**會把聲音傳到 Google 並計費**；環境變數 `GEMINI_MODEL` 可換模型 |
+
+- 串流模型第一次使用會從 HuggingFace 下載到 `models\streaming\`（各約 200 MB）。
+- 簡體轉繁體需要 `pip install opencc-python-reimplemented`，沒裝就顯示簡體字。
+- 2026-11-30 實測（70 秒錄音）：Whisper 每 20 秒一片要 10～40 秒才出字；Gemini flash-lite 每 10 秒一片約 13 秒出字、準確度較差；sherpa-onnx Paraformer 講完約 0.5 秒出字、CPU 負擔約 20%，有同音錯字也沒有標點，適合當即時跑馬燈；Zipformer 字會一直重複，不採用。
+
 ## 疑難排解
 
 詳見 `USER_GUIDE.md` 的「常見問題」。最常見的幾項：
@@ -73,7 +90,7 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 
 ## 隱私
 
-所有辨識都在你的電腦上完成。程式只在第一次下載模型時連網，錄音內容不會上傳。錄音檔與逐字稿只存在本機 `recordings` 資料夾（不會進 git），不需要時可自行刪除。`voice_debug.log` 會記錄辨識出來的文字，如不想保留可隨時刪除。
+所有語音辨識都在你的電腦上完成，錄音的聲音不會上傳。程式會在第一次下載模型時連網；另外，會議模式設定了金鑰時，會把逐字稿的**文字**送到 Anthropic（Claude）或 Google（Gemini）勘誤、整理會議記錄（清除金鑰就恢復完全離線）。`tools\test_gemini_asr.py` 測試程式是例外，它會把聲音送到 Google。錄音檔與逐字稿只存在本機 `recordings` 資料夾（不會進 git），不需要時可自行刪除。`voice_debug.log` 會記錄辨識出來的文字，如不想保留可隨時刪除。
 
 ## 授權與致謝
 

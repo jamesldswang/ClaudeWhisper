@@ -12,6 +12,8 @@
   複製到剪貼簿的是整理好的版本，見 postprocess.py
   音源可選「麥克風」或「電腦播放的聲音」(喇叭輸出，WASAPI loopback，需 soundcard 套件)；
   開啟「即時寫入記事本」時，每轉好一小片就直接插入記事本尾端(不模擬鍵盤、不搶焦點)
+  音源「通話」= 麥克風(我) + 電腦播放的聲音(對方) 混在一起，給 LINE 電腦版等網路通話用；
+  會議模式下依聲道直接標出「我 / 對方」；設定金鑰後再由 Gemini 或 Claude 整理成會議記錄(minutes.md)
 
 使用 faster-whisper 在本機辨識，不需要網路 (第一次執行會下載模型)。
 """
@@ -54,7 +56,7 @@ LANGS = [
 START_KEY = "R"                 # Alt+R
 STOP_KEY = "X"                  # Alt+X
 PREVIEW_CHARS = 72              # 浮動視窗顯示最後幾個字
-__version__ = "0.4.2"
+__version__ = "0.5.1"
 APP_NAME = "VoiceToClipWhisper"
 MODEL_SIZE = "small"           # tiny / base / small / medium  (越大越準越慢)
 SR = 16000
@@ -65,7 +67,11 @@ CUT_GRACE_SEC = 5               # 時間到後最多再等幾秒，找安靜的�
 SLICE_SEC = 20                  # 錄音中滿幾秒後，找安靜瞬間把一小片送去背景轉寫(停止後只剩最後一小片要等)
 SLICE_MAX_SEC = 29              # 一小片最長幾秒就硬切；Whisper 以 30 秒為一個窗口，超過會多算一整窗、反而變慢
 NOTEPAD_SLICE_SEC = 8           # 「即時寫入記事本」開啟時改用較短的小片，文字較快出現(稍微犧牲準確度)
-SOURCES = [("麥克風", "mic"), ("電腦播放的聲音 (喇叭輸出)", "loopback")]
+SOURCES = [("麥克風", "mic"), ("電腦播放的聲音 (喇叭輸出)", "loopback"),
+           ("通話：麥克風＋電腦聲音 (LINE 等)", "call")]
+BLOCK_SEC = 0.1                 # 每一小塊聲音的長度；「通話」音源以此為單位記錄兩邊的音量
+CALL_LB_MAX_SEC = 1.0           # 電腦聲音與麥克風時脈不同步時，最多累積多少秒就丟掉舊的(避免越差越多)
+CALL_SPEAKERS = ("我", "對方")    # 「通話」音源：0 = 麥克風那一邊，1 = 電腦播出的那一邊
 # ---------------------------------------------------------------
 
 ui_queue: "queue.Queue" = queue.Queue()
@@ -347,10 +353,14 @@ class Engine:
         self.meeting = bool(settings.get("meeting_mode", False))
         # 刻意只讀使用者在選單填入的金鑰、不讀環境變數：逐字稿要不要送出去必須是明確的選擇
         self.api_key = str(settings.get("anthropic_api_key", "")).strip()
-        self.source = settings.get("source", "mic") if settings.get("source") in ("mic", "loopback") else "mic"
+        self.gemini_key = str(settings.get("gemini_api_key", "")).strip()
+        self.gemini_model = str(settings.get("gemini_model", "")).strip() or postprocess.GEMINI_MODEL
+        self.source = settings.get("source", "mic") if settings.get("source") in [c for _, c in SOURCES] else "mic"
         self.to_notepad = bool(settings.get("to_notepad", False))
         self.notepad = NotepadWriter()
         self.lb_stop = threading.Event()
+        self.minutes = bool(settings.get("minutes", True))
+        self.call_energy = []     # 「通話」音源：每 BLOCK_SEC 一筆 (麥克風能量, 電腦聲音能量)
 
     def _save(self, key, value):
         s = load_settings()
@@ -386,6 +396,17 @@ class Engine:
         s["meeting_mode"] = self.meeting
         save_settings(s)
         log(f"meeting_mode = {self.meeting}")
+
+    def toggle_minutes(self):
+        self.minutes = not self.minutes
+        self._save("minutes", self.minutes)
+
+    def set_gemini_key(self, key):
+        self.gemini_key = key.strip()
+        s = load_settings()
+        s["gemini_api_key"] = self.gemini_key
+        save_settings(s)
+        log(f"gemini minutes {'enabled' if self.gemini_key else 'disabled'}")
 
     def set_api_key(self, key):
         self.api_key = key.strip()
@@ -489,6 +510,7 @@ class Engine:
         self.recording = True
         self.cut_count = self.done_count = 0
         self.last_text = ""
+        self.call_energy = []
         self.audio_q = queue.Queue()
         self.parts_q = queue.Queue()
         log(f"session start: {self.session_dir} (每 {self.chunk_min} 分鐘一段)")
@@ -522,6 +544,9 @@ class Engine:
             threading.Thread(target=self.notepad.open, daemon=True).start()
         if self.source == "loopback":
             if not self._start_loopback(q):
+                return
+        elif self.source == "call":
+            if not self._start_call(q):
                 return
         else:
             try:
@@ -569,6 +594,50 @@ class Engine:
                 msg = f"無法錄電腦播放的聲音\n請確認有預設的播放裝置(喇叭/耳機)\n{e}"
             self._fail(msg)
             return False
+        return True
+
+    def _start_call(self, q):
+        """「通話」音源：麥克風 + 電腦播放的聲音。以麥克風為時脈，每來一小塊麥克風聲音，
+        就從電腦聲音的緩衝取等長的一塊相加後交給錄音迴圈；同時記下兩邊的能量，之後用來分「我 / 對方」"""
+        lb_q = queue.Queue()
+        if not self._start_loopback(lb_q):
+            return False
+        mic_q = queue.Queue()
+        try:
+            self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="float32",
+                                         blocksize=int(SR * BLOCK_SEC),
+                                         callback=lambda indata, f, t, st: mic_q.put(indata[:, 0].copy()))
+            self.stream.start()
+        except Exception as e:
+            log(f"mic error: {e!r}")
+            self._fail("無法開啟麥克風\n請確認已接上麥克風，並在「設定 > 隱私權與安全性 > 麥克風」允許桌面應用程式存取\n" + str(e))
+            return False
+        stop, energy = self.lb_stop, self.call_energy
+
+        def mixer():
+            pending = []
+            while not stop.is_set():
+                try:
+                    m = mic_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                while True:
+                    try:
+                        pending.append(lb_q.get_nowait())
+                    except queue.Empty:
+                        break
+                lb = np.concatenate(pending) if pending else np.zeros(0, np.float32)
+                if len(lb) > CALL_LB_MAX_SEC * SR:
+                    lb = lb[-len(m):]               # 電腦聲音累積太多(時脈漂移)：只留最新的
+                take, rest = lb[:len(m)], lb[len(m):]
+                pending = [rest] if len(rest) else []
+                if len(take) < len(m):
+                    take = np.concatenate([take, np.zeros(len(m) - len(take), np.float32)])
+                energy.append((float(np.mean(m * m)), float(np.mean(take * take))))
+                q.put(np.clip(m + take, -1.0, 1.0))
+
+        threading.Thread(target=mixer, daemon=True).start()
+        log("call source: mic + loopback")
         return True
 
     def _record_loop(self, q):
@@ -690,11 +759,18 @@ class Engine:
         """⑤ 分辨說話者 → transcript_v1.txt，⑥ 勘誤 → transcript_v2.txt。
         回傳 (要複製的文字, 檔名, 警告)。任何一步失敗都退回上一步的成果，逐字稿不會因此不見"""
         note = lambda s: ui_queue.put(("note", s))
+        call = self.source == "call" and bool(self.call_energy)
         try:
             t0 = time.time()
-            turns = postprocess.diarize(session_dir, SPEAKER_MODEL_DIR, note)
-            speakers = postprocess.assign_speakers(segments, turns)
+            if call:     # 通話：哪一邊聲道比較大聲就是誰說的，不必猜聲紋
+                speakers = postprocess.speakers_by_channel(segments, self.call_energy, BLOCK_SEC)
+            else:
+                turns = postprocess.diarize(session_dir, SPEAKER_MODEL_DIR, note)
+                speakers = postprocess.assign_speakers(segments, turns)
             lines = postprocess.build_lines(segments, speakers, self.join)
+            if call:
+                for x in lines:
+                    x["name"] = CALL_SPEAKERS[x["speaker"]]
             v1 = postprocess.format_lines(lines)
             with open(os.path.join(session_dir, "transcript_v1.txt"), "w", encoding="utf-8") as f:
                 f.write(v1 + "\n")
@@ -720,10 +796,28 @@ class Engine:
             v2 = postprocess.format_lines(lines)
             with open(os.path.join(session_dir, "transcript_v2.txt"), "w", encoding="utf-8") as f:
                 f.write(v2 + "\n")
-            return v2, "transcript_v2.txt", warning
         except Exception as e:
             log(f"correction error: {e!r}")
             return v1, "transcript_v1.txt", f"勘誤失敗，已複製未勘誤的版本：{e}"
+        if not (self.minutes and (self.gemini_key or self.api_key)) or warning:
+            return v2, "transcript_v2.txt", warning
+        try:     # ⑧ 整理成會議記錄；失敗只是少了記錄，逐字稿照常複製
+            info = {"kind": "通話" if call else "會議",
+                    "start": os.path.basename(session_dir),
+                    "duration_sec": int(segments[-1][1])}
+            if self.gemini_key:      # 有 Gemini 金鑰就用 Gemini 整理，否則用 Claude
+                minutes, w = postprocess.gemini_minutes(v2, terms, info, self.gemini_key, note, self.gemini_model)
+            else:
+                minutes, w = postprocess.ai_minutes(v2, terms, info, self.api_key, note)
+            if not minutes:
+                return v2, "transcript_v2.txt", w
+            with open(os.path.join(session_dir, "minutes.md"), "w", encoding="utf-8") as f:
+                f.write(minutes + "\n")
+            log(f"minutes ({'gemini' if self.gemini_key else 'claude'}): {len(minutes)} chars")
+            return f"{minutes}\n\n---\n\n## 逐字稿\n\n{v2}", "minutes.md", ""
+        except Exception as e:
+            log(f"minutes error: {e!r}")
+            return v2, "transcript_v2.txt", f"整理會議記錄失敗，已複製逐字稿：{e}"
 
     def stop(self):
         if not self.recording:
@@ -859,9 +953,13 @@ class Overlay:
             Menu.SEPARATOR,
             Item("會議模式 (分辨說話者＋勘誤)", lambda: eng.toggle_meeting(),
                  checked=lambda item: eng.meeting),
+            Item("整理成會議記錄 (需金鑰)", lambda: eng.toggle_minutes(),
+                 checked=lambda item: eng.minutes),
             Item("編輯詞庫…", lambda: ui_queue.put(("open_glossary", None))),
-            Item(lambda item: f"AI 勘誤金鑰… ({'已啟用' if eng.api_key else '未設定'})",
-                 lambda: ui_queue.put(("ask_key", None))),
+            Item(lambda item: f"AI 勘誤金鑰 (Claude)… ({'已啟用' if eng.api_key else '未設定'})",
+                 lambda: ui_queue.put(("ask_key", "claude"))),
+            Item(lambda item: f"會議記錄金鑰 (Gemini)… ({'已啟用' if eng.gemini_key else '未設定'})",
+                 lambda: ui_queue.put(("ask_key", "gemini"))),
             Menu.SEPARATOR,
             Item("開機自動啟動", lambda: toggle_autostart(),
                  checked=lambda item: autostart_enabled()),
@@ -967,29 +1065,32 @@ class Overlay:
         spin.selection_range(0, "end")
 
     # ---- AI 勘誤金鑰設定視窗 ----
-    def ask_key(self):
+    def ask_key(self, kind="claude"):
         if getattr(self, "key_dlg", None) and self.key_dlg.winfo_exists():
-            self.key_dlg.lift()
-            self.key_dlg.focus_force()
-            return
+            self.key_dlg.destroy()
+        gemini = kind == "gemini"
         d = self.key_dlg = tk.Toplevel(self.root)
-        d.title("AI 勘誤金鑰")
+        d.title("會議記錄金鑰 (Gemini)" if gemini else "AI 勘誤金鑰 (Claude)")
         d.resizable(False, False)
         d.attributes("-topmost", True)
         font = ("Microsoft JhengHei UI", 11)
         frm = tk.Frame(d, padx=20, pady=16)
         frm.pack()
-        tk.Label(frm, text="Anthropic API 金鑰：", font=font).pack(anchor="w")
-        var = tk.StringVar(value=self.engine.api_key)
+        tk.Label(frm, text="Google Gemini API 金鑰：" if gemini else "Anthropic API 金鑰：", font=font).pack(anchor="w")
+        var = tk.StringVar(value=self.engine.gemini_key if gemini else self.engine.api_key)
         entry = tk.Entry(frm, textvariable=var, width=46, show="•", font=font)
         entry.pack(pady=8)
         tk.Label(frm, justify="left", fg="#666", font=("Microsoft JhengHei UI", 9),
-                 text="填入後，會議模式的逐字稿「文字」會傳送到 Anthropic 校對，並依用量計費；\n"
-                      "聲音不會傳送。金鑰以明文存在本機 settings.json。\n"
-                      "清除金鑰就恢復完全離線，只套用詞庫。").pack(anchor="w")
+                 text=("填入後，會議模式的逐字稿「文字」會傳送到 Google，由 Gemini 整理成會議記錄，\n"
+                       "並依用量計費；聲音不會傳送。有這把金鑰時，會議記錄一律用 Gemini 整理。\n"
+                       "金鑰以明文存在本機 settings.json。清除金鑰就改回 Claude(若有設定)或不整理。")
+                 if gemini else
+                      ("填入後，會議模式的逐字稿「文字」會傳送到 Anthropic 校對，並依用量計費；\n"
+                       "聲音不會傳送。金鑰以明文存在本機 settings.json。\n"
+                       "清除金鑰就恢復完全離線，只套用詞庫。")).pack(anchor="w")
 
         def save(key):
-            self.engine.set_api_key(key)
+            (self.engine.set_gemini_key if gemini else self.engine.set_api_key)(key)
             d.destroy()
 
         btns = tk.Frame(frm)
@@ -1025,7 +1126,7 @@ class Overlay:
         h, m, s = e // 3600, e % 3600 // 60, e % 60
         t = f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
         eng = self.engine
-        what = "錄電腦聲音" if eng.source == "loopback" else "錄音中"
+        what = {"loopback": "錄電腦聲音", "call": "錄通話"}.get(eng.source, "錄音中")
         return (f"{what} {t}　第 {eng.cut_count + 1} 段　已轉寫 {self.done}/{self.cut}"
                 f"　(每 {eng.chunk_min} 分切段，Alt+X 停止)")
 
@@ -1052,7 +1153,7 @@ class Overlay:
             self.title_note = ""
             self.title.config(text=self.rec_title())
             eng = self.engine
-            src = "正在錄電腦播放的聲音" if eng.source == "loopback" else "錄音中"
+            src = {"loopback": "正在錄電腦播放的聲音", "call": "正在錄通話 (麥克風＋電腦聲音)"}.get(eng.source, "錄音中")
             dst = "，文字會即時寫入記事本" if eng.to_notepad else f"，每 {eng.chunk_min} 分鐘自動切一段並在背景轉成文字"
             self.set_text(src + dst + "…")
             self.set_tray(True)
@@ -1089,7 +1190,8 @@ class Overlay:
             if full:
                 ok = set_clipboard(full)
                 self.draw_dot("#2ecc71", 8)
-                self.title.config(text=f"✔ 完整逐字稿已複製 ({parts} 段)，Ctrl+V 貼上" if ok else "複製失敗")
+                what = "會議記錄＋逐字稿" if fname == "minutes.md" else "完整逐字稿"
+                self.title.config(text=f"✔ {what}已複製 ({parts} 段)，Ctrl+V 貼上" if ok else "複製失敗")
                 saved = f"已存到：{os.path.join(folder, fname)}"
                 self.set_text(f"{warning}\n{saved}" if warning else saved, full=bool(warning))
                 self.show(4 if warning else 3)
@@ -1105,7 +1207,7 @@ class Overlay:
         elif kind == "open_dir":
             self.open_dir()
         elif kind == "ask_key":
-            self.ask_key()
+            self.ask_key(data or "claude")
         elif kind == "open_glossary":
             self.open_glossary()
         elif kind == "error":
