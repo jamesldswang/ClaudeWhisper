@@ -2,6 +2,23 @@
 
 版本號格式：`主版本.次版本.修訂`。每次修改程式時，請同步更新 `voice_whisper.pyw` 裡的 `__version__` 與這份檔案。
 
+## [0.6.1] - 2026-11-30
+
+### 修正
+- 英文術語、專有名詞轉錯（例如「GAS 把 Column E 的副檔名給我，放在 Column B」轉成「Yes，把 Column1 的副檔名給我，放在 Column1」）：轉文字時把詞庫裡的正確詞接在提示詞後面（「常用詞：…」）提示給 Whisper。實測同一段錄音就轉對了，速度不變。以前詞庫的正確詞只在設定 Claude 金鑰時給 AI 勘誤參考。
+- 詞庫每一小片重讀，改完存檔不必重開程式；提示最多約 200 字，越新加的詞優先。
+- 若 Whisper 照抄「常用詞：…」整串會自動刪掉；但詞庫裡的詞本身不會被當成照抄刪掉（真的講了「Column E」要保留）。
+
+## [0.6.0] - 2026-11-30
+
+### 新增
+- 即時字幕：錄音中浮動視窗邊講邊出字（講完約半秒出現），像 Google 翻譯的麥克風。用 sherpa-onnx 串流 Paraformer 中英雙語模型（新檔 `live_caption.py`），完全離線，CPU 負擔約 20%。只給錄音中看；停止後複製、存檔的仍是 Whisper 轉的正式逐字稿。系統匣「即時字幕 (邊講邊出字)」可關閉（預設開啟）；選日文時自動關閉。
+- 第一次使用自動下載約 240 MB 的即時字幕模型到 `models\streaming\paraformer\`，下載完成前照舊顯示 Whisper 的「最新：…」。
+- 即時字幕的簡體字用 OpenCC 轉成台灣繁體（新套件 `opencc-python-reimplemented`）。
+
+### 變更
+- `build_exe.bat` 重新打包前，先把 `dist\VoiceWhisper` 裡的 `settings.json`（金鑰）、`glossary.txt`、`recordings\`、`models\`、`voice_debug.log` 移到 `build_keep\`，打包完再搬回去。以前重新打包會把它們一起刪掉。
+
 ## [0.5.1] - 2026-11-30
 
 ### 新增

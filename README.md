@@ -11,7 +11,7 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 - 分段長度可在系統匣選單選 1–30 分鐘，或自訂 1–240 分鐘
 - 停止後合併成完整逐字稿，自動複製到剪貼簿，Ctrl+V 貼上
 - 錄音檔（wav）與逐字稿（txt）保留在 `recordings\<日期_時間>\`
-- 紅色呼吸燈浮動視窗，顯示錄音時間、第幾段、已轉寫幾段
+- 紅色呼吸燈浮動視窗，**邊講邊出字**（即時字幕，離線串流辨識，講完約半秒出現），並顯示錄音時間、第幾段、已轉寫幾段
 - 中英混合自動偵測，也可固定繁中、簡中、英文、日文
 - 常駐系統匣，可設定開機自動啟動
 - 錄 LINE 電腦版等網路通話：音源選「通話」同時錄麥克風與電腦聲音，自動標出「我 / 對方」，設定金鑰後由 Gemini 或 Claude 整理成會議記錄（摘要、決議、待辦）
@@ -39,6 +39,8 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 | 檔案 | 用途 |
 |---|---|
 | `voice_whisper.pyw` | 主程式（離線 Whisper 版） |
+| `live_caption.py` | 即時字幕：sherpa-onnx 串流 Paraformer（中英），只顯示在浮動視窗 |
+| `postprocess.py` | 會議模式：分辨說話者、勘誤、整理會議記錄 |
 | `start_whisper.bat` | 一鍵啟動：自動找 Python、建 `.venv`、裝套件、背景啟動 |
 | `requirements_whisper.txt` | 套件清單 |
 | `build_exe.bat` | 打包成 exe（PyInstaller，`--onedir`） |
@@ -46,7 +48,7 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 | `recordings\` | 每次錄音一個資料夾：`part_001.wav`/`.txt`…、`transcript.txt` |
 | `settings.json` | 記住分段長度等設定 |
 | `USER_GUIDE.md` | 使用手冊 |
-| `CHANGELOG.md` | 更新紀錄（目前版本 0.5.1） |
+| `CHANGELOG.md` | 更新紀錄（目前版本 0.6.1） |
 | `SKILL.md` | 給 Claude 的維護說明 |
 | `tools\` | 評估用的測試程式（見下方「測試工具」），不影響主程式 |
 
@@ -66,7 +68,7 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 
 ## 測試工具
 
-`tools\` 裡是評估「更快出字」的測試程式，主程式沒有用到。在專案資料夾用 PowerShell 執行：
+`tools\` 裡是評估「更快出字」的測試程式（v0.6.0 的即時字幕就是依這些結果選了 Paraformer），主程式沒有用到。在專案資料夾用 PowerShell 執行：
 
 | 指令 | 用途 |
 |---|---|

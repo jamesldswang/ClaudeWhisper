@@ -28,13 +28,37 @@ if not exist ".venv\Scripts\python.exe" (
 )
 ".venv\Scripts\python.exe" -m pip install --upgrade pip
 ".venv\Scripts\python.exe" -m pip install -r requirements_whisper.txt pyinstaller || (echo 安裝套件失敗 & pause & exit /b)
+rem PyInstaller 會整個刪掉重建 dist\VoiceWhisper；先把使用者資料(金鑰設定、錄音、模型…)移到 build_keep，打包完再搬回去
+set "KEEP=%~dp0build_keep"
+if exist "%KEEP%" (
+  echo build_keep 資料夾還在，裡面可能是上次打包時保留的設定與錄音。
+  echo 請先把裡面的東西搬回 dist\VoiceWhisper 或確認不需要後刪除，再重新打包。
+  pause
+  exit /b
+)
+if exist "dist\VoiceWhisper" (
+  mkdir "%KEEP%"
+  for %%F in (settings.json glossary.txt voice_debug.log) do if exist "dist\VoiceWhisper\%%F" move /y "dist\VoiceWhisper\%%F" "%KEEP%\" >nul
+  for %%D in (recordings models) do if exist "dist\VoiceWhisper\%%D" move /y "dist\VoiceWhisper\%%D" "%KEEP%\" >nul
+)
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --onedir --noconsole --name VoiceWhisper ^
   --hidden-import pystray._win32 ^
   --collect-all faster_whisper --collect-all ctranslate2 --collect-all onnxruntime ^
   --collect-all tokenizers --collect-all av --collect-all _sounddevice_data ^
   --collect-all huggingface_hub --collect-all soundcard ^
-  --collect-all sherpa_onnx --collect-all anthropic ^
-  voice_whisper.pyw || (echo 打包失敗 & pause & exit /b)
+  --collect-all sherpa_onnx --collect-all anthropic --collect-all opencc ^
+  voice_whisper.pyw || (echo 打包失敗 & call :restore & pause & exit /b)
+call :restore
 echo.
 echo 完成！請執行 dist\VoiceWhisper\VoiceWhisper.exe  (整個 VoiceWhisper 資料夾要一起保留)
 pause
+exit /b
+
+:restore
+if not exist "%KEEP%" exit /b
+if not exist "dist\VoiceWhisper" mkdir "dist\VoiceWhisper"
+for %%F in (settings.json glossary.txt voice_debug.log) do if exist "%KEEP%\%%F" move /y "%KEEP%\%%F" "dist\VoiceWhisper\" >nul
+for %%D in (recordings models) do if exist "%KEEP%\%%D" move /y "%KEEP%\%%D" "dist\VoiceWhisper\" >nul
+rmdir "%KEEP%" 2>nul && echo 已搬回設定、錄音與模型。
+if exist "%KEEP%" echo 注意：build_keep 裡還有沒搬回去的檔案，請手動搬到 dist\VoiceWhisper
+exit /b

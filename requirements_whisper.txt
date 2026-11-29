@@ -6,3 +6,4 @@ faster-whisper
 soundcard
 sherpa-onnx
 anthropic
+opencc-python-reimplemented

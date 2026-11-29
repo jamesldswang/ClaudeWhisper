@@ -21,3 +21,6 @@ recordings/
 settings.json
 glossary.txt
 models/
+
+# 打包時暫存的使用者資料
+build_keep/

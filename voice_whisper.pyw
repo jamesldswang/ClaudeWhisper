@@ -14,6 +14,8 @@
   開啟「即時寫入記事本」時，每轉好一小片就直接插入記事本尾端(不模擬鍵盤、不搶焦點)
   音源「通話」= 麥克風(我) + 電腦播放的聲音(對方) 混在一起，給 LINE 電腦版等網路通話用；
   會議模式下依聲道直接標出「我 / 對方」；設定金鑰後再由 Gemini 或 Claude 整理成會議記錄(minutes.md)
+  「即時字幕」開啟時，錄音中浮動視窗用 sherpa-onnx 串流模型邊講邊出字(見 live_caption.py)；
+  正式逐字稿仍由 Whisper 產生
 
 使用 faster-whisper 在本機辨識，不需要網路 (第一次執行會下載模型)。
 """
@@ -43,6 +45,7 @@ import numpy as np
 import sounddevice as sd
 
 import postprocess
+from live_caption import LiveCaption
 
 # ----------------------------- 設定 -----------------------------
 DEFAULT_LANG = "auto"          # 預設語言
@@ -56,7 +59,8 @@ LANGS = [
 START_KEY = "R"                 # Alt+R
 STOP_KEY = "X"                  # Alt+X
 PREVIEW_CHARS = 72              # 浮動視窗顯示最後幾個字
-__version__ = "0.5.1"
+HINT_MAX_CHARS = 200            # 詞庫提示最多幾個字；Whisper 的提示詞上限約 224 個 token，太長會被截掉
+__version__ = "0.6.1"
 APP_NAME = "VoiceToClipWhisper"
 MODEL_SIZE = "small"           # tiny / base / small / medium  (越大越準越慢)
 SR = 16000
@@ -85,6 +89,8 @@ LOG_PATH = os.path.join(BASE_DIR, "voice_debug.log")
 REC_DIR = os.path.join(BASE_DIR, "recordings")          # 每次錄音一個子資料夾
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
 SPEAKER_MODEL_DIR = os.path.join(BASE_DIR, "models", "speaker")
+LIVE_MODEL_DIR = os.path.join(BASE_DIR, "models", "streaming", "paraformer")
+LIVE_LANGS = ("auto", "zh-TW", "zh-CN", "en-US")   # 即時字幕模型只會中文和英文
 GLOSSARY_PATH = os.path.join(BASE_DIR, "glossary.txt")
 
 
@@ -284,10 +290,17 @@ PROMPTS = {
 _CLAUSE_SPLIT = re.compile(r"[，,。.、；;！!？?]+")     # 不以空白分句，否則中英混合句會被拆成單字
 
 
+_HINT_ECHO = re.compile(r"(常用詞|Vocabulary)\s*[:：][^。.\n]*[。.]?")
+
+
 def strip_prompt_echo(text, prompt):
-    """保險：把結果裡被照抄的提示詞子句刪掉(只刪 6 字以上的整句，避免誤刪正常內容)"""
-    if not prompt or not text:
+    """保險：把結果裡被照抄的提示詞子句刪掉(只刪 6 字以上的整句，避免誤刪正常內容)，
+    以及照抄的「常用詞：…」整串"""
+    if not text:
         return text
+    text = _HINT_ECHO.sub("", text)
+    if not prompt:
+        return text.strip(" ，,、﹑")
     for clause in _CLAUSE_SPLIT.split(prompt):
         if len(clause) >= 6 and clause in text:
             text = re.sub(re.escape(clause) + r"[，,。.、；;！!？?\s]*", "", text)
@@ -361,6 +374,21 @@ class Engine:
         self.lb_stop = threading.Event()
         self.minutes = bool(settings.get("minutes", True))
         self.call_energy = []     # 「通話」音源：每 BLOCK_SEC 一筆 (麥克風能量, 電腦聲音能量)
+        self.live_on = bool(settings.get("live_caption", True))
+        self.live_active = False  # 這一場錄音有沒有開即時字幕
+        self.live = LiveCaption(LIVE_MODEL_DIR, self._live_text, self._live_note, log, postprocess._download)
+
+    def _live_text(self, text, error):
+        ui_queue.put(("live", (text, error)))
+
+    @staticmethod
+    def _live_note(msg):
+        ui_queue.put(("note", msg) if msg else ("ready", None))
+
+    def toggle_live(self):
+        """錄音中切換，下次開始錄音生效"""
+        self.live_on = not self.live_on
+        self._save("live_caption", self.live_on)
 
     def _save(self, key, value):
         s = load_settings()
@@ -453,19 +481,46 @@ class Engine:
             self.load_model()
         except Exception as e:
             log(f"warm_up error: {e!r}")
+        if self.live_on:
+            try:
+                self.live.load(allow_download=False)   # 已下載過才預先載入；第一次下載等開始錄音再做
+            except Exception as e:
+                log(f"live warm_up error: {e!r}")
+
+    def whisper_prompt(self):
+        """範例句 + 詞庫裡的正確詞。實測(2026-11-30)：「Column E」「GAS」原本被聽成「Column1」「Yes」，
+        把詞放進提示詞後就轉對了，而且不會變慢"""
+        base = PROMPTS.get(self.lang) or ""
+        try:
+            terms, _ = postprocess.load_glossary(GLOSSARY_PATH)   # 每次重讀，改完詞庫不必重開程式
+        except Exception as e:
+            log(f"glossary read error: {e!r}")
+            terms = []
+        picked, used = [], 0
+        for t in reversed(terms):               # 詞太多時，越後面(越新加)的詞優先
+            if used + len(t) + 1 > HINT_MAX_CHARS:
+                break
+            picked.append(t)
+            used += len(t) + 1
+        hint = "、".join(reversed(picked))
+        if hint:
+            hint = ("Vocabulary: " if self.lang.startswith(("en", "ja")) else "常用詞：") + hint + "。"
+        return (base + hint) or None, base or None
 
     def transcribe(self, audio):
         """回傳 (文字, [(開始秒, 結束秒, 句子), ...])，秒數相對於這片聲音的開頭"""
-        prompt = PROMPTS.get(self.lang)
-        text, segments = self._transcribe(audio, prompt)
+        prompt, base = self.whisper_prompt()
+        text, segments = self._transcribe(audio, prompt, base)
         if not text and prompt:
             # 實測：小聲的英文配上中文提示詞，可能整段被判成「沒說話」而回傳空白；不帶提示詞再試一次
-            text, segments = self._transcribe(audio, None)
+            text, segments = self._transcribe(audio, None, None)
             if text:
                 log("empty with prompt, retried without prompt")
         return text, segments
 
-    def _transcribe(self, audio, prompt):
+    def _transcribe(self, audio, prompt, base):
+        """prompt：實際給 Whisper 的提示詞；base：只有範例句的部分，用來刪掉被照抄的提示詞。
+        詞庫的詞不能拿來刪：使用者真的說了「Column E」時要保留"""
         model = self.load_model()
         lang = None if self.lang == "auto" else self.lang.split("-")[0]
         segs, _ = model.transcribe(
@@ -484,9 +539,9 @@ class Engine:
         )
         segs = list(segs)
         text = normalize_punct(collapse_repeats(self.join([x.text.strip() for x in segs]).strip()))
-        segments = [(x.start, x.end, strip_prompt_echo(normalize_punct(collapse_repeats(x.text.strip())), prompt))
+        segments = [(x.start, x.end, strip_prompt_echo(normalize_punct(collapse_repeats(x.text.strip())), base))
                     for x in segs]
-        return strip_prompt_echo(text, prompt), [x for x in segments if x[2]]
+        return strip_prompt_echo(text, base), [x for x in segments if x[2]]
 
     # ---- 開始 / 停止 ----
     def toggle(self):
@@ -513,7 +568,10 @@ class Engine:
         self.call_energy = []
         self.audio_q = queue.Queue()
         self.parts_q = queue.Queue()
-        log(f"session start: {self.session_dir} (每 {self.chunk_min} 分鐘一段)")
+        self.live_active = self.live_on and self.lang in LIVE_LANGS
+        if self.live_active:
+            self.live.start(trad=self.lang != "zh-CN")
+        log(f"session start: {self.session_dir} (每 {self.chunk_min} 分鐘一段, live={self.live_active})")
         ui_queue.put(("start", None))
         beep(880)
         threading.Thread(target=self._run, daemon=True).start()
@@ -522,6 +580,7 @@ class Engine:
         self.recording = False
         self.finishing = False
         self.lb_stop.set()
+        self.live.finish()
         try:
             if self.stream:
                 self.stream.stop()
@@ -685,6 +744,8 @@ class Engine:
             if c is None:
                 break
             c = np.clip(c, -1.0, 1.0)
+            if self.live_active:
+                self.live.feed(c)
             wf.writeframes((c * 32767).astype(np.int16).tobytes())
             n += len(c)
             buf.append(c)
@@ -697,6 +758,7 @@ class Engine:
             elif buf_n >= (NOTEPAD_SLICE_SEC if self.to_notepad else SLICE_SEC) * SR \
                     and (quiet or buf_n >= SLICE_MAX_SEC * SR):
                 flush(False)
+        self.live.finish()
         close_part()
         self.parts_q.put(None)               # 告訴轉寫執行緒：沒有下一段了
 
@@ -881,6 +943,7 @@ class Overlay:
         self.rec_start = 0.0
         self.cut = self.done = 0
         self.title_note = ""
+        self.live_seen = False     # 這場錄音即時字幕已經出過字：之後不再用 Whisper 的「最新：」蓋掉
 
         r = self.root = tk.Tk()
         r.withdraw()
@@ -941,6 +1004,8 @@ class Overlay:
             Menu.SEPARATOR,
             Item(lambda item: f"音源：{dict((c, n) for n, c in SOURCES)[eng.source]}",
                  Menu(*[source_item(n, c) for n, c in SOURCES])),
+            Item("即時字幕 (邊講邊出字)", lambda: eng.toggle_live(),
+                 checked=lambda item: eng.live_on),
             Item("即時寫入記事本", lambda: eng.toggle_notepad(),
                  checked=lambda item: eng.to_notepad),
             Item(lambda item: f"分段長度：每 {eng.chunk_min} 分鐘", Menu(
@@ -1151,6 +1216,7 @@ class Overlay:
             self.rec_start = time.time()
             self.cut = self.done = 0
             self.title_note = ""
+            self.live_seen = False
             self.title.config(text=self.rec_title())
             eng = self.engine
             src = {"loopback": "正在錄電腦播放的聲音", "call": "正在錄通話 (麥克風＋電腦聲音)"}.get(eng.source, "錄音中")
@@ -1161,10 +1227,19 @@ class Overlay:
         elif kind == "progress":
             self.cut, self.done, last = data
             if self.anim:
-                if last:
+                if last and not self.live_seen:
                     self.set_text(f"最新：{last}")
             else:
                 self.title.config(text=f"已停止，轉寫剩下的段落中 ({self.done}/{self.cut})，請稍候…")
+        elif kind == "live":
+            text, error = data
+            if self.anim:
+                if error:
+                    self.live_seen = False
+                    self.set_text(error)
+                elif text:
+                    self.live_seen = True
+                    self.set_text(text)
         elif kind == "note":
             if self.anim:
                 self.title_note = data
