@@ -3,9 +3,11 @@
 
 在背景開一個看不見的 Chrome(獨立設定檔，不碰使用者平常的瀏覽器)，載入本機的一個小網頁；
 主程式把錄到的聲音經 http://127.0.0.1 送進網頁，網頁把它當成音軌交給 SpeechRecognition，文字再傳回來。
-瀏覽器不會自己開麥克風，所以麥克風、電腦聲音、通話三種音源都能用，也和存檔的 wav 是同一份聲音。
+瀏覽器不會自己開麥克風，所以電腦播放的聲音也能用，也和存檔的 wav 是同一份聲音。
 聲音會傳到 Google 的伺服器。失敗時由主程式改用離線 Whisper，這裡任何錯誤只要如實回報。
 2026-12-19 實測：停止後約 0.1 秒有結果；中文沒有標點。Edge 隱藏執行時回報 network 錯誤，不採用。
+兩個人的聲音混在一起(通話)時，雲端會突然不再出字、也不回報錯誤(76 秒的通話只拿到兩句)，所以網頁要自己
+監看：一直有人在講卻沒有新的文字，就回報 stalled 和最後出字的位置(cut)，之後的聲音由 Whisper 接手。
 """
 import ctypes
 import ctypes.wintypes as wt
@@ -23,12 +25,13 @@ import numpy as np
 
 SR = 16000
 READY_TIMEOUT = 15              # 瀏覽器啟動到網頁連上來最多等幾秒
+SILENT_SEC = 6                  # 錄音中網頁每秒報到一次；幾秒沒消息就當作瀏覽器當掉
 POLL_SEC = 20                   # 網頁等指令的長輪詢，多久沒指令就重連一次
 
 PAGE = """<!doctype html><meta charset="utf-8"><title>cloud speech</title><script>
 "use strict";
 const KEY = "__KEY__", RATE = __RATE__, SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-const LEAD = 0.15, MAX_LAG = 0.5;      // 聲音提早幾秒排進去播；落後超過幾秒就跳過安靜的片段追上
+const LEAD = 0.15, MAX_LAG = 0.5, LOUD = 0.015, STALL_SEC = 8, STALL_TAIL_SEC = 4;      // 聲音提早幾秒排進去播；落後超過幾秒就跳過安靜的片段追上
 // 舊版 Chrome 會忽略音軌、改聽麥克風；支援的版本收到不是音軌的東西會丟 TypeError
 function trackSupported() {
   if (!SR) return false;
@@ -44,14 +47,15 @@ async function flush(s) {
     s.dirty = false;
     try {
       await fetch("/event?k=" + KEY, { method: "POST", body: JSON.stringify(
-        { id: s.id, finals: s.finals, interim: s.interim, error: s.error, done: s.done }) });
+        { id: s.id, finals: s.finals, interim: s.interim, error: s.error, done: s.done, cut: s.cut }) });
     } catch { break; }                  // 主程式不在了
   }
   s.sending = false;
 }
 function begin(id, lang) {
-  const s = { id, finals: [], interim: "", error: "", done: false };
-  const finish = (error) => { if (s.done) return; s.error ||= error; s.done = true; flush(s); ac?.close(); };
+  const s = { id, finals: [], interim: "", error: "", done: false, cut: 0 };
+  const beat = setInterval(() => flush(s), 1000);      // 報到：程序結束要很久才看得出來，不能只看程序
+  const finish = (error) => { if (s.done) return; clearInterval(beat); s.error ||= error; s.done = true; flush(s); ac?.close(); };
   let ac = null;
   if (!trackSupported()) return finish("unsupported");
   ac = new AudioContext({ sampleRate: RATE });
@@ -63,6 +67,12 @@ function begin(id, lang) {
   const keep = (text) => { text = text.trim(); if (text) s.finals.push([from || pos(), pos(), text]); from = 0; };
 
   let fed = 0;                          // 已處理的錄音長度(秒)
+  let unheard = 0, shown = "";          // 上次出字之後，又播了幾秒有人在講的聲音
+  function stall() {                    // 雲端沒在聽了：已有的字留著，從最後出字的地方起交給 Whisper
+    keep(s.interim); s.interim = "";
+    finish("stalled");
+    try { rec.abort(); } catch {}
+  }
   function play(pcm) {
     const len = pcm.length / RATE, lag = next - ac.currentTime;
     let sum = 0;
@@ -74,6 +84,7 @@ function begin(id, lang) {
     const src = ac.createBufferSource();
     src.buffer = buf; src.connect(dest);
     next = Math.max(next, ac.currentTime + LEAD);
+    if (Math.sqrt(sum / pcm.length) >= LOUD * 32768) src.onended = () => { if (!s.done && (unheard += len) > STALL_SEC) stall(); };
     src.start(next);
     next += len;
     offset = fed - next;
@@ -109,13 +120,15 @@ function begin(id, lang) {
       const r = e.results[i];
       if (r.isFinal) keep(r[0].transcript); else { from ||= pos(); s.interim += r[0].transcript; }
     }
+    const text = s.finals.map((f) => f[2]).join("") + s.interim;
+    if (text.replace(/\\s/g, "") !== shown) { shown = text.replace(/\\s/g, ""); unheard = 0; s.cut = Math.max(0, pos() - 0.7); }
     flush(s);
   };
   rec.onerror = (e) => { if (e.error !== "no-speech" && e.error !== "aborted") s.error = e.error; };
   rec.onend = () => {                   // 瀏覽器安靜一陣子會自己停：還在錄就接著聽；還沒定稿的字也留下來
     listening = false;
     keep(s.interim); s.interim = "";
-    if (s.stopping || s.error) return finish("");
+    if (s.stopping || s.error) return finish(unheard > STALL_TAIL_SEC ? "stalled" : "");
     try { rec.start(track); flush(s); } catch (err) { finish(String(err)); }
   };
   ac.resume().then(() => { rec.start(track); return pull(); }).catch((err) => finish(String(err)));
@@ -130,7 +143,7 @@ function begin(id, lang) {
 })();
 </script>"""
 
-ERRORS = {"network": "連不上雲端", "unsupported": "Chrome 版本太舊，請更新",
+ERRORS = {"stalled": "雲端聽不清楚", "network": "連不上雲端", "unsupported": "Chrome 版本太舊，請更新",
           "language-not-supported": "雲端不支援這個語言",
           "not-allowed": "Chrome 不允許語音辨識", "service-not-allowed": "Chrome 不允許語音辨識"}
 
@@ -173,6 +186,7 @@ class CloudSpeech:
         self.server = self.proc = self.job = None
         self.gen = 0                    # 第幾個瀏覽器；舊瀏覽器留下的連線不能拿走新的指令
         self.connected = False
+        self.seen = 0.0                 # 網頁最後一次報到的時間
         self.q = self.pending = None    # pending：這一場的聲音；finish() 之後瀏覽器可能還沒來拿
         self.state = {"id": 0, "finals": [], "interim": "", "error": "", "done": True}
 
@@ -241,8 +255,9 @@ class CloudSpeech:
             """確定瀏覽器開著，並看著它到這一場結束；開不了或中途當掉就回報"""
             try:
                 self.open()
+                self.seen = time.monotonic()
                 while self.state["id"] == sid and not self.state["done"]:
-                    if not self.alive():
+                    if not self.alive() or time.monotonic() - self.seen > SILENT_SEC:
                         raise RuntimeError("Chrome 中途關閉了")
                     time.sleep(0.5)
             except Exception as e:
@@ -250,6 +265,7 @@ class CloudSpeech:
                 with self.cv:
                     if self.state["id"] == sid and not self.state["done"]:
                         self.state = {**self.state, "error": str(e), "done": True}
+                        self.connected = False           # 下次錄音重開瀏覽器
                         self.cv.notify_all()
         threading.Thread(target=watch, daemon=True).start()
         return sid
@@ -269,16 +285,18 @@ class CloudSpeech:
         return s["id"] != sid or (s["done"] and bool(s["error"]))
 
     def result(self, sid, timeout=10):
-        """finish() 之後等結果。回傳 ([(開始秒, 結束秒, 文字)], 錯誤訊息)；成功時錯誤訊息是空字串"""
+        """finish() 之後等結果。回傳 ([(開始秒, 結束秒, 文字)], 錯誤訊息, 可用到第幾秒)。
+        成功時錯誤訊息是空字串；中途聽不清楚時，第三個值之前的文字仍可用；其他錯誤是 0，文字都不要用"""
         with self.cv:
             ok = self.cv.wait_for(lambda: self.state["id"] != sid or self.state["done"], timeout)
             s = self.state
         if s["id"] != sid:
-            return [], "已開始另一場錄音"
+            return [], "已開始另一場錄音", 0
         if not ok:
             self.close()                # 卡住了：關掉，下次錄音重開
-            return [], "雲端沒有回應"
-        return [tuple(x) for x in s["finals"]], ERRORS.get(s["error"], s["error"])
+            return [], "雲端沒有回應", 0
+        return ([tuple(x) for x in s["finals"]], ERRORS.get(s["error"], s["error"]),
+                s["cut"] if s["error"] == "stalled" else 0)
 
     # ---- 本機小伺服器 ----
     def _serve(self):
@@ -340,6 +358,7 @@ class CloudSpeech:
                 with cloud.cv:
                     fresh = s["id"] == cloud.state.get("id") and not cloud.state["done"]
                     if fresh:
+                        cloud.seen = time.monotonic()
                         cloud.state = s
                         cloud.cv.notify_all()
                 self.reply(b"{}")

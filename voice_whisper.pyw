@@ -65,7 +65,7 @@ START_KEY = "R"                 # Alt+R
 STOP_KEY = "X"                  # Alt+X
 PREVIEW_CHARS = 72              # 浮動視窗顯示最後幾個字
 HINT_MAX_CHARS = 200            # 詞庫提示最多幾個字；Whisper 的提示詞上限約 224 個 token，太長會被截掉
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 APP_NAME = "VoiceToClipWhisper"
 MODEL_SIZE = "small"           # tiny / base / small / medium  (越大越準越慢)
 SR = 16000
@@ -387,6 +387,7 @@ class Engine:
         self.engine = "cloud" if settings.get("engine") == "cloud" else "whisper"
         self.cloud = CloudSpeech(BROWSER_DIR, lambda text: self._live_text(text, None), log)
         self.cloud_id = None      # 這一場錄音的雲端辨識編號；None = 這一場用離線 Whisper
+        self.using = "whisper"    # 這一場實際用的：cloud / whisper / switched(雲端失敗，已改用 Whisper)，給標題顯示
 
     def _live_text(self, text, error):
         ui_queue.put(("live", (text, error)))
@@ -595,12 +596,14 @@ class Engine:
         self.audio_q = queue.Queue()
         self.parts_q = queue.Queue()
         self.cloud_id = None
-        if self.engine == "cloud":
+        if self.engine == "cloud" and self.source != "call":     # 兩人的聲音混在一起，雲端會漏掉大半
             self.cloud_id = self.cloud.start("zh-TW" if self.lang == "auto" else self.lang)
+        self.using = "whisper" if self.cloud_id is None else "cloud"
         self.live_active = self.live_on and self.lang in LIVE_LANGS and self.cloud_id is None
         if self.live_active:
             self.live.start(trad=self.lang != "zh-CN")
-        log(f"session start: {self.session_dir} (每 {self.chunk_min} 分鐘一段, engine={self.engine}, live={self.live_active})")
+        log(f"session start: {self.session_dir} (每 {self.chunk_min} 分鐘一段, source={self.source}, "
+            f"engine={self.using}, live={self.live_active})")
         ui_queue.put(("start", None))
         beep(880)
         threading.Thread(target=self._run, daemon=True).start()
@@ -796,13 +799,15 @@ class Engine:
 
     def _transcribed(self, parts_q, problems):
         """依序產生 (段號, wav 路徑, 長度秒, 是否這一段最後一片, 開始秒, 轉寫函式)，直到錄音結束。
-        雲端：先留著聲音，錄完用雲端的句子；雲端失敗(原因放進 problems)就把留著的聲音交給 Whisper"""
+        雲端：先留著聲音，錄完用雲端的句子；雲端失敗(原因放進 problems)就把留著的聲音交給 Whisper，
+        如果只是中途聽不清楚，斷掉之前仍用雲端的句子"""
+        def to_float(audio):
+            return audio.astype(np.float32) / 32767 if audio.dtype == np.int16 else audio
+
         def whisper(item):
             idx, path, audio, last, start = item
-            if audio is not None and audio.dtype == np.int16:
-                audio = audio.astype(np.float32) / 32767
             return (idx, path, None if audio is None else len(audio) / SR, last, start,
-                    lambda: self.transcribe(audio))
+                    lambda: self.transcribe(to_float(audio)))
 
         sid = self.cloud_id
         if sid is not None:
@@ -817,39 +822,59 @@ class Engine:
                 else:                        # int16 省一半記憶體
                     idx, path, audio, last, start = item
                     held.append((idx, path, None if audio is None else (audio * 32767).astype(np.int16), last, start))
-            finals, err = self.cloud.result(sid)
-            log(f"cloud: {len(finals)} sentences, error={err!r}")
-            if finals and not err:
-                # 雲端的中文沒有標點：停頓過的兩句之間補逗號，才不會黏在一起
-                finals = [(a, b, t + "，" if i < len(finals) - 1 and "\u3040" <= t[-1] <= "\u9fff" else t)
-                          for i, (a, b, t) in enumerate(finals)]
-                voiced = [i for i, x in enumerate(held) if x[2] is not None]
-                for i, (idx, path, audio, last, start) in enumerate(held):
-                    mine = []
-                    if audio is not None:    # 每一句歸給它開始時的那一片；超出尾端的歸最後一片
-                        end = start + len(audio) / SR
-                        while finals and (finals[0][0] < end or i == voiced[-1]):
-                            a, b, text = finals.pop(0)
-                            mine.append((a - start, b - start, normalize_punct(text)))
-                    yield (idx, path, None if audio is None else len(audio) / SR, last, start,
-                           lambda mine=mine: (self.join([x[2] for x in mine]), mine))
-                return
+            finals, err, cut = self.cloud.result(sid)
+            log(f"cloud: {len(finals)} sentences, error={err!r}, cut={cut:.1f}")
             if err:
-                problems.append(f"雲端辨識失敗({err})，已改用離線 Whisper")
-                msg = f"雲端辨識失敗({err})，改用離線 Whisper…"
+                self.using = "switched"
+                msg = f"雲端辨識失敗({err})，" + ("後半段" if cut else "") + "改用離線 Whisper"
+                problems.append(msg)
                 if self.recording:           # 還在錄：離線即時字幕接手
-                    ui_queue.put(("live", (None, msg)))
+                    ui_queue.put(("live", (None, msg + "…")))
                     if self.live_on and self.lang in LIVE_LANGS:
                         self.live.start(trad=self.lang != "zh-CN")
                         self.live_active = True
                         if not self.recording:           # 剛好在這時按了停止
                             self.live.finish()
                 else:
-                    ui_queue.put(("note", msg))
-            for item in held:
-                yield whisper(item)
-            if ended:
-                return
+                    ui_queue.put(("note", "已改用 Whisper，轉寫中，請稍候…"))
+            if not finals:
+                cut = 0
+            elif not err:
+                cut = float("inf")
+            if not cut:
+                finals = []
+            # 雲端的中文沒有標點：停頓過的兩句之間補逗號，才不會黏在一起
+            finals = [(a, b, t + "，" if (i < len(finals) - 1 or err) and "\u3040" <= t[-1] <= "\u9fff" else t)
+                      for i, (a, b, t) in enumerate(finals)]
+            voiced = [i for i, x in enumerate(held) if x[2] is not None and x[4] < cut]
+            last_cloud = voiced[-1] if ended and voiced else -1
+
+            def items():
+                yield from held
+                while not ended and (item := parts_q.get()) is not None:
+                    yield item
+
+            for i, item in enumerate(items()):
+                idx, path, audio, last, start = item
+                if audio is None or start >= cut:
+                    yield whisper(item)
+                    continue
+                mine, sec = [], len(audio) / SR      # 每一句歸給它開始時的那一片；剩下的歸雲端聽到的最後一片
+                while finals and (finals[0][0] < start + sec or i == last_cloud or cut <= start + sec):
+                    a, b, text = finals.pop(0)
+                    mine.append((a - start, b - start, normalize_punct(text)))
+                rest = to_float(audio[int((cut - start) * SR):]) if cut < start + sec - 0.5 else None
+
+                def mixed(mine=mine, rest=rest, offset=cut - start):
+                    """這一片雲端聽到的部分，加上(若有)斷掉之後由 Whisper 補轉的部分"""
+                    texts, segs = [x[2] for x in mine], list(mine)
+                    if rest is not None:
+                        text, more = self.transcribe(rest)
+                        texts.append(text)
+                        segs = [(a, min(b, offset), t) for a, b, t in segs] + [(a + offset, b + offset, t) for a, b, t in more]
+                    return self.join(texts), segs
+                yield idx, path, sec, last, start, mixed
+            return
         while (item := parts_q.get()) is not None:
             yield whisper(item)
 
@@ -1050,9 +1075,9 @@ class Overlay:
         head.pack(fill="x")
         self.canvas = tk.Canvas(head, width=22, height=22, bg=self.BG, highlightthickness=0)
         self.canvas.pack(side="left")
-        self.title = tk.Label(head, text="語音轉文字", bg=self.BG, fg="white",
+        self.title = tk.Label(head, text="語音轉文字", bg=self.BG, fg="white", anchor="w",
                               font=("Microsoft JhengHei UI", 11, "bold"))
-        self.title.pack(side="left", padx=(8, 0))
+        self.title.pack(side="left", padx=(8, 0), fill="x", expand=True)   # 靠左：太長時只切尾端
 
         self.lbl = tk.Label(body, text="", bg=self.BG, fg="#e6e6e6", justify="left", anchor="nw",
                             wraplength=520, height=3, width=1,
@@ -1277,7 +1302,7 @@ class Overlay:
         if code == "cloud" and not tkinter.messagebox.askokcancel(
                 "改用雲端辨識",
                 "錄音時，聲音會即時傳到 Google 的伺服器辨識，不再是完全離線。\n"
-                "音源選「電腦播放的聲音」或「通話」時，對方的聲音也會傳送。\n\n"
+                "音源選「電腦播放的聲音」時，播放的內容也會傳送。\n音源選「通話」時一律用離線 Whisper，不會傳送。\n\n"
                 "需要網路，並已安裝 Chrome。失敗時會自動改用離線 Whisper。\n\n要改用雲端辨識嗎？"):
             return
         threading.Thread(target=self.engine.set_engine, args=(code,), daemon=True).start()
@@ -1302,12 +1327,19 @@ class Overlay:
         h, m, s = e // 3600, e % 3600 // 60, e % 60
         t = f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
         eng = self.engine
-        what = {"loopback": "錄電腦聲音", "call": "錄通話"}.get(eng.source, "錄音中")
-        return (f"{what} {t}　第 {eng.cut_count + 1} 段　已轉寫 {self.done}/{self.cut}"
-                f"　(每 {eng.chunk_min} 分切段，Alt+X 停止)")
+        what = {"loopback": "錄電腦", "call": "錄通話"}.get(eng.source, "錄音中")
+        using = {"cloud": "(雲端)", "switched": "已改用 Whisper"}.get(eng.using, "(Whisper)")
+        return f"{what} {t}　Alt+{STOP_KEY} 停止　{using}"
+
+    def wait_title(self, count=""):
+        what = {"cloud": "等雲端結果", "whisper": "Whisper 轉寫中"}.get(self.engine.using)
+        return f"已停止，{what}{count}，請稍候…" if what else f"已改用 Whisper，轉寫中{count}，請稍候…"
 
     # ---- 主迴圈 ----
     def tick(self):
+        fg = "#ffb74d" if self.engine.using == "switched" else "white"      # 雲端失敗改用 Whisper：標題一直是橘色
+        if self.title.cget("fg") != fg:
+            self.title.config(fg=fg)
         if self.anim:
             p = (math.sin(time.time() * 2.6) + 1) / 2
             self.draw_dot(f"#{int(105 + 150 * p):02x}1a1a", 6 + 3 * p)
@@ -1330,7 +1362,7 @@ class Overlay:
             self.live_seen = False
             self.title.config(text=self.rec_title())
             eng = self.engine
-            src = {"loopback": "正在錄電腦播放的聲音", "call": "正在錄通話 (麥克風＋電腦聲音)"}.get(eng.source, "錄音中")
+            src = {"loopback": "正在錄電腦播放的聲音", "call": "正在錄通話 (麥克風＋電腦聲音，用離線 Whisper)"}.get(eng.source, "錄音中")
             if eng.cloud_id is not None:
                 src += " (雲端辨識)"
             dst = "，文字會即時寫入記事本" if eng.to_notepad and eng.cloud_id is None else "" if eng.cloud_id is not None else f"，每 {eng.chunk_min} 分鐘自動切一段並在背景轉成文字"
@@ -1343,7 +1375,7 @@ class Overlay:
                 if last and not self.live_seen:
                     self.set_text(f"最新：{last}")
             else:
-                self.title.config(text=f"已停止，轉寫剩下的段落中 ({self.done}/{self.cut})，請稍候…")
+                self.title.config(text=self.wait_title(f" ({self.done}/{self.cut})"))
         elif kind == "live":
             text, error = data
             if self.anim:
@@ -1366,7 +1398,7 @@ class Overlay:
             self.title_note = ""
             self.set_tray(False)
             self.draw_dot("#f1c40f", 8)
-            self.title.config(text="已停止，轉寫剩下的段落中，請稍候…")
+            self.title.config(text=self.wait_title())
             self.show()
         elif kind == "raw":
             ok = set_clipboard(data)
@@ -1387,7 +1419,7 @@ class Overlay:
                 self.draw_dot("#2ecc71", 8)
                 what = {"minutes.md": "會議記錄＋逐字稿",
                         "transcript_v2.txt": "整理好的逐字稿"}.get(fname, "完整逐字稿")
-                self.title.config(text=f"✔ {what}已複製 ({parts} 段)，Ctrl+V 貼上" if ok else "複製失敗")
+                self.title.config(text=f"✔ {what}已複製({parts}段)，Ctrl+V 貼上" if ok else "複製失敗")
                 saved = f"已存到：{os.path.join(folder, fname)}"
                 self.set_text(f"{warning}\n{saved}" if warning else saved, full=bool(warning))
                 self.show(4 if warning else 3)

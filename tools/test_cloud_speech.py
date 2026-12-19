@@ -42,8 +42,8 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
                 c.feed(audio[i:i + 1600])
             t1 = time.time()
             c.finish()
-            finals, err = c.result(sid)
-            print(f"{name}：第一個字 {first and round(first, 1)}s，停止後 {time.time() - t1:.1f}s 有結果，錯誤={err!r}")
+            finals, err, cut = c.result(sid)
+            print(f"{name}：第一個字 {first and round(first, 1)}s，停止後 {time.time() - t1:.1f}s 有結果，錯誤={err!r}" + (f"，可用到 {cut:.1f}s" if cut else ""))
             for a, b, text in finals:
                 print(f"  [{a:.1f}-{b:.1f}] {text}")
     finally:
