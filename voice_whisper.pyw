@@ -17,8 +17,10 @@
   會議模式下依聲道直接標出「我 / 對方」；設定金鑰後再由 Gemini 或 Claude 整理成會議記錄(minutes.md)
   「即時字幕」開啟時，錄音中浮動視窗用 sherpa-onnx 串流模型邊講邊出字(見 live_caption.py)；
   正式逐字稿仍由 Whisper 產生
+  辨識引擎可改選「雲端 (Chrome)」：聲音傳到 Google，邊講邊出字、停止後馬上有結果(見 cloud_speech.py)；
+  失敗時自動改用離線 Whisper
 
-使用 faster-whisper 在本機辨識，不需要網路 (第一次執行會下載模型)。
+預設使用 faster-whisper 在本機辨識，不需要網路 (第一次執行會下載模型)。
 """
 import asyncio
 import ctypes
@@ -33,6 +35,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.messagebox
 import wave
 import winreg
 import winsound
@@ -46,6 +49,7 @@ import numpy as np
 import sounddevice as sd
 
 import postprocess
+from cloud_speech import CloudSpeech
 from live_caption import LiveCaption
 
 # ----------------------------- 設定 -----------------------------
@@ -61,7 +65,7 @@ START_KEY = "R"                 # Alt+R
 STOP_KEY = "X"                  # Alt+X
 PREVIEW_CHARS = 72              # 浮動視窗顯示最後幾個字
 HINT_MAX_CHARS = 200            # 詞庫提示最多幾個字；Whisper 的提示詞上限約 224 個 token，太長會被截掉
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 APP_NAME = "VoiceToClipWhisper"
 MODEL_SIZE = "small"           # tiny / base / small / medium  (越大越準越慢)
 SR = 16000
@@ -74,6 +78,7 @@ SLICE_MAX_SEC = 29              # 一小片最長幾秒就硬切；Whisper 以 3
 NOTEPAD_SLICE_SEC = 8           # 「即時寫入記事本」開啟時改用較短的小片，文字較快出現(稍微犧牲準確度)
 SOURCES = [("麥克風", "mic"), ("電腦播放的聲音 (喇叭輸出)", "loopback"),
            ("通話：麥克風＋電腦聲音 (LINE 等)", "call")]
+ENGINES = [("離線 Whisper (聲音不外傳)", "whisper"), ("雲端 Chrome (快，聲音會傳到 Google)", "cloud")]
 BLOCK_SEC = 0.1                 # 每一小塊聲音的長度；「通話」音源以此為單位記錄兩邊的音量
 CALL_LB_MAX_SEC = 1.0           # 電腦聲音與麥克風時脈不同步時，最多累積多少秒就丟掉舊的(避免越差越多)
 CALL_SPEAKERS = ("我", "對方")    # 「通話」音源：0 = 麥克風那一邊，1 = 電腦播出的那一邊
@@ -93,6 +98,7 @@ SPEAKER_MODEL_DIR = os.path.join(BASE_DIR, "models", "speaker")
 LIVE_MODEL_DIR = os.path.join(BASE_DIR, "models", "streaming", "paraformer")
 LIVE_LANGS = ("auto", "zh-TW", "zh-CN", "en-US")   # 即時字幕模型只會中文和英文
 GLOSSARY_PATH = os.path.join(BASE_DIR, "glossary.txt")
+BROWSER_DIR = os.path.join(os.environ.get("LOCALAPPDATA", BASE_DIR), APP_NAME, "browser")   # 雲端辨識用的 Chrome 設定檔
 
 
 def load_settings():
@@ -378,6 +384,9 @@ class Engine:
         self.live_on = bool(settings.get("live_caption", True))
         self.live_active = False  # 這一場錄音有沒有開即時字幕
         self.live = LiveCaption(LIVE_MODEL_DIR, self._live_text, self._live_note, log, postprocess._download)
+        self.engine = "cloud" if settings.get("engine") == "cloud" else "whisper"
+        self.cloud = CloudSpeech(BROWSER_DIR, lambda text: self._live_text(text, None), log)
+        self.cloud_id = None      # 這一場錄音的雲端辨識編號；None = 這一場用離線 Whisper
 
     def _live_text(self, text, error):
         ui_queue.put(("live", (text, error)))
@@ -402,6 +411,16 @@ class Engine:
         if not self.recording and not self.finishing:
             self.source = code
             self._save("source", code)
+
+    def set_engine(self, code):
+        """錄音中不能換，下次開始錄音生效"""
+        if self.recording or self.finishing or code == self.engine:
+            return
+        self.engine = code
+        self._save("engine", code)
+        if code != "cloud":
+            self.cloud.close()
+        self.warm_up()
 
     def toggle_notepad(self):
         """錄音中也可切換，下一小片起生效"""
@@ -478,6 +497,12 @@ class Engine:
         return self.model
 
     def warm_up(self):
+        if self.engine == "cloud":             # Whisper 等雲端失敗、真的要用時才載入
+            try:
+                self.cloud.open()
+            except Exception as e:
+                log(f"cloud warm_up error: {e!r}")
+            return
         try:
             self.load_model()
         except Exception as e:
@@ -569,10 +594,13 @@ class Engine:
         self.call_energy = []
         self.audio_q = queue.Queue()
         self.parts_q = queue.Queue()
-        self.live_active = self.live_on and self.lang in LIVE_LANGS
+        self.cloud_id = None
+        if self.engine == "cloud":
+            self.cloud_id = self.cloud.start("zh-TW" if self.lang == "auto" else self.lang)
+        self.live_active = self.live_on and self.lang in LIVE_LANGS and self.cloud_id is None
         if self.live_active:
             self.live.start(trad=self.lang != "zh-CN")
-        log(f"session start: {self.session_dir} (每 {self.chunk_min} 分鐘一段, live={self.live_active})")
+        log(f"session start: {self.session_dir} (每 {self.chunk_min} 分鐘一段, engine={self.engine}, live={self.live_active})")
         ui_queue.put(("start", None))
         beep(880)
         threading.Thread(target=self._run, daemon=True).start()
@@ -582,6 +610,7 @@ class Engine:
         self.finishing = False
         self.lb_stop.set()
         self.live.finish()
+        self.cloud.finish()
         try:
             if self.stream:
                 self.stream.stop()
@@ -747,6 +776,7 @@ class Engine:
             c = np.clip(c, -1.0, 1.0)
             if self.live_active:
                 self.live.feed(c)
+            self.cloud.feed(c)               # 沒用雲端時什麼都不做
             wf.writeframes((c * 32767).astype(np.int16).tobytes())
             n += len(c)
             buf.append(c)
@@ -760,28 +790,85 @@ class Engine:
                     and (quiet or buf_n >= SLICE_MAX_SEC * SR):
                 flush(False)
         self.live.finish()
+        self.cloud.finish()
         close_part()
         self.parts_q.put(None)               # 告訴轉寫執行緒：沒有下一段了
 
+    def _transcribed(self, parts_q, problems):
+        """依序產生 (段號, wav 路徑, 長度秒, 是否這一段最後一片, 開始秒, 轉寫函式)，直到錄音結束。
+        雲端：先留著聲音，錄完用雲端的句子；雲端失敗(原因放進 problems)就把留著的聲音交給 Whisper"""
+        def whisper(item):
+            idx, path, audio, last, start = item
+            if audio is not None and audio.dtype == np.int16:
+                audio = audio.astype(np.float32) / 32767
+            return (idx, path, None if audio is None else len(audio) / SR, last, start,
+                    lambda: self.transcribe(audio))
+
+        sid = self.cloud_id
+        if sid is not None:
+            held, ended = [], False
+            while not ended and not self.cloud.failed(sid):
+                try:
+                    item = parts_q.get(timeout=0.5)      # 不能一直等：要馬上發現雲端斷了
+                except queue.Empty:
+                    continue
+                if item is None:
+                    ended = True
+                else:                        # int16 省一半記憶體
+                    idx, path, audio, last, start = item
+                    held.append((idx, path, None if audio is None else (audio * 32767).astype(np.int16), last, start))
+            finals, err = self.cloud.result(sid)
+            log(f"cloud: {len(finals)} sentences, error={err!r}")
+            if finals and not err:
+                # 雲端的中文沒有標點：停頓過的兩句之間補逗號，才不會黏在一起
+                finals = [(a, b, t + "，" if i < len(finals) - 1 and "\u3040" <= t[-1] <= "\u9fff" else t)
+                          for i, (a, b, t) in enumerate(finals)]
+                voiced = [i for i, x in enumerate(held) if x[2] is not None]
+                for i, (idx, path, audio, last, start) in enumerate(held):
+                    mine = []
+                    if audio is not None:    # 每一句歸給它開始時的那一片；超出尾端的歸最後一片
+                        end = start + len(audio) / SR
+                        while finals and (finals[0][0] < end or i == voiced[-1]):
+                            a, b, text = finals.pop(0)
+                            mine.append((a - start, b - start, normalize_punct(text)))
+                    yield (idx, path, None if audio is None else len(audio) / SR, last, start,
+                           lambda mine=mine: (self.join([x[2] for x in mine]), mine))
+                return
+            if err:
+                problems.append(f"雲端辨識失敗({err})，已改用離線 Whisper")
+                msg = f"雲端辨識失敗({err})，改用離線 Whisper…"
+                if self.recording:           # 還在錄：離線即時字幕接手
+                    ui_queue.put(("live", (None, msg)))
+                    if self.live_on and self.lang in LIVE_LANGS:
+                        self.live.start(trad=self.lang != "zh-CN")
+                        self.live_active = True
+                        if not self.recording:           # 剛好在這時按了停止
+                            self.live.finish()
+                else:
+                    ui_queue.put(("note", msg))
+            for item in held:
+                yield whisper(item)
+            if ended:
+                return
+        while (item := parts_q.get()) is not None:
+            yield whisper(item)
+
     def _transcribe_worker(self, parts_q, session_dir):
         texts = []
+        problems = []
         pieces = []                          # 目前這一段已轉好的小片文字
         segments = []                        # 整場錄音的句子 (開始秒, 結束秒, 文字)
-        while True:
-            item = parts_q.get()
-            if item is None:
-                break
-            idx, path, audio, last, start = item
-            if audio is not None:
+        for idx, path, sec, last, start, transcribe in self._transcribed(parts_q, problems):
+            if sec is not None:
                 try:
                     t0 = time.time()
-                    piece, segs = self.transcribe(audio)
+                    piece, segs = transcribe()
                     segments += [(start + s, start + e, t) for s, e, t in segs]
-                    log(f"part {idx} slice {len(audio) / SR:.1f}s -> {time.time() - t0:.1f}s")
+                    log(f"part {idx} slice {sec:.1f}s -> {time.time() - t0:.1f}s")
                 except Exception as e:
                     log(f"transcribe part {idx} error: {e!r}")
                     piece = f"[第 {idx} 段部分轉寫失敗：{e}，錄音檔 {os.path.basename(path)} 仍保留]"
-                    segments.append((start, start + len(audio) / SR, piece))
+                    segments.append((start, start + sec, piece))
                 pieces.append(piece)
                 self.last_text = piece or self.last_text
                 if piece and self.to_notepad:
@@ -816,6 +903,7 @@ class Engine:
             if full:         # 整理要等一陣子：原始逐字稿先放進剪貼簿，整理好再由 done 換成精準版
                 ui_queue.put(("raw", full))
             result, fname, warning = self._post_process(session_dir, segments, full)
+        warning = "\n".join([*problems, *([warning] if warning else [])])
         self.finishing = False
         log(f"done: {len(texts)} parts -> {session_dir}")
         ui_queue.put(("done", (result, session_dir, len(texts), fname, warning)))
@@ -996,6 +1084,11 @@ class Overlay:
                         checked=lambda item: eng.source == code, radio=True,
                         enabled=lambda item: not eng.recording and not eng.finishing)
 
+        def engine_item(name, code):
+            return Item(name, lambda: ui_queue.put(("set_engine", code)),
+                        checked=lambda item: eng.engine == code, radio=True,
+                        enabled=lambda item: not eng.recording and not eng.finishing)
+
         def chunk_item(m):
             return Item(f"{m} 分鐘", lambda: eng.set_chunk_min(m),
                         checked=lambda item: eng.chunk_min == m, radio=True)
@@ -1007,8 +1100,11 @@ class Overlay:
             Menu.SEPARATOR,
             Item(lambda item: f"音源：{dict((c, n) for n, c in SOURCES)[eng.source]}",
                  Menu(*[source_item(n, c) for n, c in SOURCES])),
+            Item(lambda item: f"辨識引擎：{'雲端 Chrome' if eng.engine == 'cloud' else '離線 Whisper'}",
+                 Menu(*[engine_item(n, c) for n, c in ENGINES])),
             Item("即時字幕 (邊講邊出字)", lambda: eng.toggle_live(),
-                 checked=lambda item: eng.live_on),
+                 checked=lambda item: eng.live_on or eng.engine == "cloud",
+                 enabled=lambda item: eng.engine != "cloud"),      # 雲端本來就邊講邊出字
             Item("即時寫入記事本", lambda: eng.toggle_notepad(),
                  checked=lambda item: eng.to_notepad),
             Item(lambda item: f"分段長度：每 {eng.chunk_min} 分鐘", Menu(
@@ -1174,6 +1270,18 @@ class Overlay:
         d.focus_force()
         entry.focus_set()
 
+    def set_engine(self, code):
+        """改用雲端前先講清楚聲音會傳出去"""
+        if code == self.engine.engine:
+            return
+        if code == "cloud" and not tkinter.messagebox.askokcancel(
+                "改用雲端辨識",
+                "錄音時，聲音會即時傳到 Google 的伺服器辨識，不再是完全離線。\n"
+                "音源選「電腦播放的聲音」或「通話」時，對方的聲音也會傳送。\n\n"
+                "需要網路，並已安裝 Chrome。失敗時會自動改用離線 Whisper。\n\n要改用雲端辨識嗎？"):
+            return
+        threading.Thread(target=self.engine.set_engine, args=(code,), daemon=True).start()
+
     def open_glossary(self):
         try:
             postprocess.ensure_glossary(GLOSSARY_PATH)
@@ -1223,7 +1331,9 @@ class Overlay:
             self.title.config(text=self.rec_title())
             eng = self.engine
             src = {"loopback": "正在錄電腦播放的聲音", "call": "正在錄通話 (麥克風＋電腦聲音)"}.get(eng.source, "錄音中")
-            dst = "，文字會即時寫入記事本" if eng.to_notepad else f"，每 {eng.chunk_min} 分鐘自動切一段並在背景轉成文字"
+            if eng.cloud_id is not None:
+                src += " (雲端辨識)"
+            dst = "，文字會即時寫入記事本" if eng.to_notepad and eng.cloud_id is None else "" if eng.cloud_id is not None else f"，每 {eng.chunk_min} 分鐘自動切一段並在背景轉成文字"
             self.set_text(src + dst + "…")
             self.set_tray(True)
             self.show()
@@ -1292,6 +1402,8 @@ class Overlay:
             self.ask_chunk()
         elif kind == "open_dir":
             self.open_dir()
+        elif kind == "set_engine":
+            self.set_engine(data)
         elif kind == "ask_key":
             self.ask_key(data or "claude")
         elif kind == "open_glossary":

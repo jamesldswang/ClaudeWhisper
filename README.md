@@ -2,7 +2,7 @@
 
 Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每隔固定時間（預設 10 分鐘，可自選）自動切一段、在背景轉成文字，錄音不中斷；按 **Alt+X** 停止後合併成完整逐字稿並複製到剪貼簿，到任何能貼文字的地方按 **Ctrl+V** 即可貼上。錄音檔與逐字稿都留在本機資料夾。
 
-辨識在本機執行（[faster-whisper](https://github.com/SYSTRAN/faster-whisper)），不需要網路，也不會把聲音傳到雲端。第一次使用時需要下載一次模型。
+辨識預設在本機執行（[faster-whisper](https://github.com/SYSTRAN/faster-whisper)），不需要網路，也不會把聲音傳到雲端。第一次使用時需要下載一次模型。
 
 ## 特色
 
@@ -13,6 +13,7 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 - 會議模式分兩階段複製：原始逐字稿先可貼上，AI 整理好後剪貼簿自動換成精準版
 - 錄音檔（wav）與逐字稿（txt）保留在 `recordings\<日期_時間>\`
 - 紅色呼吸燈浮動視窗，**邊講邊出字**（即時字幕，離線串流辨識，講完約半秒出現），並顯示錄音時間、第幾段、已轉寫幾段
+- 可改用雲端辨識（Chrome 內建，聲音會傳到 Google）：停止後約 1 秒就有結果；沒網路時自動改用離線 Whisper
 - 中英混合自動偵測，也可固定繁中、簡中、英文、日文
 - 常駐系統匣，可設定開機自動啟動
 - 錄 LINE 電腦版等網路通話：音源選「通話」同時錄麥克風與電腦聲音，自動標出「我 / 對方」，設定金鑰後由 Gemini 或 Claude 整理成會議記錄（摘要、決議、待辦）
@@ -41,6 +42,7 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 |---|---|
 | `voice_whisper.pyw` | 主程式（離線 Whisper 版） |
 | `live_caption.py` | 即時字幕：sherpa-onnx 串流 Paraformer（中英），只顯示在浮動視窗 |
+| `cloud_speech.py` | 雲端辨識：背景開隱藏的 Chrome，用它的 Web Speech API |
 | `postprocess.py` | 會議模式：分辨說話者、勘誤、整理會議記錄 |
 | `start_whisper.bat` | 一鍵啟動：自動找 Python、建 `.venv`、裝套件、背景啟動 |
 | `requirements_whisper.txt` | 套件清單 |
@@ -50,7 +52,7 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 | `recordings\` | 每次錄音一個資料夾：`part_001.wav`/`.txt`…、`transcript.txt` |
 | `settings.json` | 記住分段長度等設定 |
 | `USER_GUIDE.md` | 使用手冊 |
-| `CHANGELOG.md` | 更新紀錄（目前版本 0.7.0） |
+| `CHANGELOG.md` | 更新紀錄（目前版本 0.8.0） |
 | `SKILL.md` | 給 Claude 的維護說明 |
 | `tools\` | 評估用的測試程式（見下方「測試工具」），不影響主程式 |
 
@@ -78,6 +80,7 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 | `.venv\Scripts\python.exe tools\test_streaming_asr.py list` | 列出最近的錄音 |
 | `.venv\Scripts\python.exe tools\test_streaming_asr.py 2026-11-28_084949 paraformer` | 用舊錄音模擬即時辨識，並和 Whisper 逐字稿對照（`zipformer` 可換另一個模型） |
 | `.venv\Scripts\python.exe tools\test_gemini_asr.py 錄音.wav` | 每 10 秒一片送 Gemini 轉寫，量延遲。**會把聲音傳到 Google 並計費**；環境變數 `GEMINI_MODEL` 可換模型 |
+| `.venv\Scripts\python.exe tools\test_cloud_speech.py 聲音.wav` | 測試雲端辨識與延遲。**會把聲音傳到 Google** |
 
 - 串流模型第一次使用會從 HuggingFace 下載到 `models\streaming\`（各約 200 MB）。
 - 簡體轉繁體需要 `pip install opencc-python-reimplemented`，沒裝就顯示簡體字。
@@ -94,7 +97,7 @@ Windows 桌面常駐小程式（非網頁）。按 **Alt+R** 開始錄音，每�
 
 ## 隱私
 
-所有語音辨識都在你的電腦上完成，錄音的聲音不會上傳。程式會在第一次下載模型時連網；另外，會議模式設定了金鑰時，會把逐字稿的**文字**送到 Anthropic（Claude）或 Google（Gemini）勘誤、整理會議記錄（清除金鑰就恢復完全離線）。`tools\test_gemini_asr.py` 測試程式是例外，它會把聲音送到 Google。錄音檔與逐字稿只存在本機 `recordings` 資料夾（不會進 git），不需要時可自行刪除。`voice_debug.log` 會記錄辨識出來的文字，如不想保留可隨時刪除。
+使用預設的「離線 Whisper」時，語音辨識都在你的電腦上完成，錄音的聲音不會上傳。**「辨識引擎」改選「雲端 Chrome」時，錄音期間的聲音會即時傳到 Google**（音源是電腦聲音或通話時，也包含對方的聲音）；改回離線就不再傳送。程式會在第一次下載模型時連網；另外，會議模式設定了金鑰時，會把逐字稿的**文字**送到 Anthropic（Claude）或 Google（Gemini）勘誤、整理會議記錄（清除金鑰就恢復完全離線）。`tools\test_gemini_asr.py` 與 `tools\test_cloud_speech.py` 測試程式會把聲音送到 Google。錄音檔與逐字稿只存在本機 `recordings` 資料夾（不會進 git），不需要時可自行刪除。`voice_debug.log` 會記錄辨識出來的文字，如不想保留可隨時刪除。
 
 ## 授權與致謝
 
