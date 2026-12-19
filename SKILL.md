@@ -16,6 +16,7 @@ Primary file: `voice_whisper.pyw`. The user communicates in Traditional Chinese;
 | `voice_whisper.pyw` | The app (current, offline faster-whisper) |
 | `start_whisper.bat` | Finds Python 3.11–3.14, creates `.venv`, installs `requirements_whisper.txt`, launches with `pythonw` |
 | `build_exe.bat` | Kills running `VoiceWhisper.exe`, ensures `.venv`, runs PyInstaller `--onedir --noconsole` |
+| `build_messages.txt` | Chinese messages (`id=text`, UTF-8) printed by `:say` in `build_exe.bat`. Keep the bat ASCII-only: cmd under `chcp 65001` misreads long Chinese lines and runs fragments as commands |
 | `requirements_whisper.txt` | pystray, Pillow, numpy, sounddevice, faster-whisper |
 | `voice_to_clip.pyw` (+ `start.bat`, `requirements.txt`) | Legacy version using Windows `SpeechRecognizer` via winrt. Obsolete (see History). Do not revive unless asked |
 | `voice_debug.log` | Runtime log written next to the script/exe |
@@ -25,7 +26,7 @@ Primary file: `voice_whisper.pyw`. The user communicates in Traditional Chinese;
 ## Architecture (voice_whisper.pyw)
 
 - **Threads**: Tk main loop (`Overlay`), a Win32 hotkey thread (`RegisterHotKey` ids 1 = start, 2 = stop, `MOD_ALT | MOD_NOREPEAT`), per session a recording thread (`_run` -> `_record_loop`) AND a transcription thread (`_transcribe_worker`), and the pystray tray icon (`run_detached`).
-- **UI messaging**: all cross-thread UI updates go through `ui_queue` as `(kind, data)` tuples, drained every 40 ms in `Overlay.tick`. Kinds: `start`, `progress` `(cut_count, done_count, last_text)`, `note`, `ready`, `stopping`, `busy`, `done` `(full_text, session_dir, parts)`, `error`, `ask_chunk`, `open_dir`, `quit`. Never touch Tk widgets from other threads (the tray menu also only posts `ask_chunk` / `open_dir`).
+- **UI messaging**: all cross-thread UI updates go through `ui_queue` as `(kind, data)` tuples, drained every 40 ms in `Overlay.tick`. Kinds: `start`, `progress` `(cut_count, done_count, last_text)`, `note`, `ready`, `stopping`, `raw` `full_text` (meeting mode, v0.7.0: the unprocessed transcript is copied to the clipboard before `_post_process`; `done` later overwrites it), `busy`, `done` `(full_text, session_dir, parts)`, `error`, `ask_chunk`, `open_dir`, `quit`. Never touch Tk widgets from other threads (the tray menu also only posts `ask_chunk` / `open_dir`).
 - **Engine** (`class Engine`): `start()` / `stop()` / `toggle()` / `set_lang()` / `set_chunk_min()` / `warm_up()`. State flags: `recording`, `finishing`. Counters: `cut_count`, `done_count`, `last_text`. `chunk_min` is loaded from / saved to `settings.json`.
   - `start()` refuses while `finishing` (previous session still transcribing -> `busy`), creates `REC_DIR/<timestamp>` as `session_dir`, fresh `audio_q` + `parts_q`, queues `("start")`, spawns `_run`.
   - `_run` opens `sounddevice.InputStream` (16 kHz mono float32, 100 ms blocks -> `audio_q`), starts `_transcribe_worker(parts_q, session_dir)`, then runs `_record_loop`. Recording never waits for the model; the model loads lazily inside the worker (or earlier via `warm_up` at app start).
@@ -95,7 +96,7 @@ Primary file: `voice_whisper.pyw`. The user communicates in Traditional Chinese;
 
 ## Versioning
 
-- Version lives in `__version__` at the top of `voice_whisper.pyw` (currently `0.6.1`). It is shown in the tray tooltip, the tray menu (disabled "版本" item), and the first `voice_debug.log` line of each run.
+- Version lives in `__version__` at the top of `voice_whisper.pyw` (currently `0.7.0`). It is shown in the tray tooltip, the tray menu (disabled "版本" item), and the first `voice_debug.log` line of each run.
 - Every behavior change: bump `__version__` (patch for fixes, minor for features) and add an entry to `CHANGELOG.md` (新增 / 修正 / 變更). Update the version mentioned in `README.md` and `USER_GUIDE.md` too.
 - Source control is git (target repo `https://github.com/jamesldswang/ClaudeWhisper.git`). Claude could not push from the sandbox unless the user links GitHub under Settings → Connectors; otherwise give the user the git commands. Commit messages written by Claude end with the attribution lines required by the session.
 

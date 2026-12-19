@@ -1,0 +1,14 @@
+m01=--- 打包成 exe ---
+m02=找不到 Python 3.11-3.14。以下是診斷資訊，請截圖給我：
+m03=--- py 啟動器 ---
+m04=--- PATH 上的 python ---
+m05=--- pyenv 資料夾 ---
+m06=使用的 Python:
+m07=建立 .venv 失敗
+m08=安裝套件失敗
+m09=build_keep 資料夾還在，裡面可能是上次打包時保留的設定與錄音。
+m10=請先把裡面的東西搬回 dist\VoiceWhisper 或確認不需要後刪除，再重新打包。
+m11=打包失敗
+m12=完成！請執行 dist\VoiceWhisper\VoiceWhisper.exe  (整個 VoiceWhisper 資料夾要一起保留)
+m13=已搬回設定、錄音與模型。
+m14=注意：build_keep 裡還有沒搬回去的檔案，請手動搬到 dist\VoiceWhisper

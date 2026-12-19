@@ -9,7 +9,8 @@
   系統匣(右下角)圖示：左鍵切換錄音，右鍵選單可設定分段長度 / 開啟錄音資料夾 /
   換語言 / 會議模式 / 開機自動啟動 / 結束
   會議模式開啟時，Alt+X 後再分辨說話者(離線)並勘誤(詞庫；設定 API 金鑰後加上 Claude)，
-  複製到剪貼簿的是整理好的版本，見 postprocess.py
+  複製到剪貼簿的是整理好的版本，見 postprocess.py；
+  整理期間先複製原始逐字稿，不必等 AI 就能貼上，整理好再換成精準版
   音源可選「麥克風」或「電腦播放的聲音」(喇叭輸出，WASAPI loopback，需 soundcard 套件)；
   開啟「即時寫入記事本」時，每轉好一小片就直接插入記事本尾端(不模擬鍵盤、不搶焦點)
   音源「通話」= 麥克風(我) + 電腦播放的聲音(對方) 混在一起，給 LINE 電腦版等網路通話用；
@@ -60,7 +61,7 @@ START_KEY = "R"                 # Alt+R
 STOP_KEY = "X"                  # Alt+X
 PREVIEW_CHARS = 72              # 浮動視窗顯示最後幾個字
 HINT_MAX_CHARS = 200            # 詞庫提示最多幾個字；Whisper 的提示詞上限約 224 個 token，太長會被截掉
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 APP_NAME = "VoiceToClipWhisper"
 MODEL_SIZE = "small"           # tiny / base / small / medium  (越大越準越慢)
 SR = 16000
@@ -812,6 +813,8 @@ class Engine:
             log(f"write transcript error: {e!r}")
         result, fname, warning = full, "transcript.txt", ""
         if self.meeting and segments:
+            if full:         # 整理要等一陣子：原始逐字稿先放進剪貼簿，整理好再由 done 換成精準版
+                ui_queue.put(("raw", full))
             result, fname, warning = self._post_process(session_dir, segments, full)
         self.finishing = False
         log(f"done: {len(texts)} parts -> {session_dir}")
@@ -1255,6 +1258,13 @@ class Overlay:
             self.draw_dot("#f1c40f", 8)
             self.title.config(text="已停止，轉寫剩下的段落中，請稍候…")
             self.show()
+        elif kind == "raw":
+            ok = set_clipboard(data)
+            log(f"raw transcript copied: {ok}")
+            self.title.config(text="整理中，請稍候…")
+            self.set_text("✔ 原始逐字稿已複製，可先 Ctrl+V 貼上\n整理好後會自動換成精準版" if ok
+                          else "原始逐字稿複製失敗，請等整理完成", full=True)
+            self.show()
         elif kind == "busy":
             self.title.config(text="上一次錄音還在轉寫中，完成後才能再開始")
             self.show()
@@ -1265,7 +1275,8 @@ class Overlay:
             if full:
                 ok = set_clipboard(full)
                 self.draw_dot("#2ecc71", 8)
-                what = "會議記錄＋逐字稿" if fname == "minutes.md" else "完整逐字稿"
+                what = {"minutes.md": "會議記錄＋逐字稿",
+                        "transcript_v2.txt": "整理好的逐字稿"}.get(fname, "完整逐字稿")
                 self.title.config(text=f"✔ {what}已複製 ({parts} 段)，Ctrl+V 貼上" if ok else "複製失敗")
                 saved = f"已存到：{os.path.join(folder, fname)}"
                 self.set_text(f"{warning}\n{saved}" if warning else saved, full=bool(warning))
