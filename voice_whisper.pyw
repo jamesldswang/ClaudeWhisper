@@ -64,7 +64,7 @@ START_KEY = "R"                 # Alt+R
 STOP_KEY = "X"                  # Alt+X
 PREVIEW_CHARS = 72              # 浮動視窗顯示最後幾個字
 HINT_MAX_CHARS = 200            # 詞庫提示最多幾個字；Whisper 的提示詞上限約 224 個 token，太長會被截掉
-__version__ = "0.8.2"
+__version__ = "0.8.3"
 APP_NAME = "VoiceToClipWhisper"
 MODEL_SIZE = "small"           # tiny / base / small / medium  (越大越準越慢)
 SR = 16000
@@ -1049,6 +1049,22 @@ def make_icon(recording):
 
 
 # ----------------------------- 浮動視窗 (UI) -----------------------------
+class TrayIcon(pystray.Icon):
+    """pystray 只在點了選單項目之後才重建選單，按右鍵時顯示的是上次的樣子：錄音結束後「音源」「辨識引擎」
+    會一直是灰的。所以每次按右鍵都先重建；選單正開著時不重建，否則會毀掉畫面上的選單"""
+    menu_open = False
+
+    def _on_notify(self, wparam, lparam):
+        if lparam != 0x0205 or self.menu_open:       # 0x0205 = WM_RBUTTONUP
+            return super()._on_notify(wparam, lparam)
+        self.menu_open = True
+        try:
+            self.update_menu()
+            return super()._on_notify(wparam, lparam)
+        finally:
+            self.menu_open = False
+
+
 class Overlay:
     BG = "#202020"
 
@@ -1091,7 +1107,7 @@ class Overlay:
         self.style_window()
 
         # 系統匣
-        self.tray = pystray.Icon(APP_NAME, make_icon(False), f"語音轉文字 v{__version__} (Alt+R 開始)", self.build_menu())
+        self.tray = TrayIcon(APP_NAME, make_icon(False), f"語音轉文字 v{__version__} (Alt+R 開始)", self.build_menu())
         self.tray.run_detached()
 
         r.after(40, self.tick)
