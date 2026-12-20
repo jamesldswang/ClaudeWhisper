@@ -17,10 +17,9 @@
   會議模式下依聲道直接標出「我 / 對方」；設定金鑰後再由 Gemini 或 Claude 整理成會議記錄(minutes.md)
   「即時字幕」開啟時，錄音中浮動視窗用 sherpa-onnx 串流模型邊講邊出字(見 live_caption.py)；
   正式逐字稿仍由 Whisper 產生
-  辨識引擎可改選「雲端 (Chrome)」：聲音傳到 Google，邊講邊出字、停止後馬上有結果(見 cloud_speech.py)；
-  失敗時自動改用離線 Whisper
-
-預設使用 faster-whisper 在本機辨識，不需要網路 (第一次執行會下載模型)。
+  每次啟動都用「雲端 (Chrome)」辨識：聲音傳到 Google，邊講邊出字、停止後馬上有結果(見 cloud_speech.py)；
+  失敗時、或音源選「通話」時，改用離線的 faster-whisper (第一次使用會下載模型)。
+  選單可改選離線 Whisper，只到程式結束為止
 """
 import asyncio
 import ctypes
@@ -65,7 +64,7 @@ START_KEY = "R"                 # Alt+R
 STOP_KEY = "X"                  # Alt+X
 PREVIEW_CHARS = 72              # 浮動視窗顯示最後幾個字
 HINT_MAX_CHARS = 200            # 詞庫提示最多幾個字；Whisper 的提示詞上限約 224 個 token，太長會被截掉
-__version__ = "0.8.1"
+__version__ = "0.8.2"
 APP_NAME = "VoiceToClipWhisper"
 MODEL_SIZE = "small"           # tiny / base / small / medium  (越大越準越慢)
 SR = 16000
@@ -376,6 +375,8 @@ class Engine:
         self.gemini_key = str(settings.get("gemini_api_key", "")).strip()
         self.gemini_model = str(settings.get("gemini_model", "")).strip() or postprocess.GEMINI_MODEL
         self.source = settings.get("source", "mic") if settings.get("source") in [c for _, c in SOURCES] else "mic"
+        if self.source == "call":       # 通話只能用離線 Whisper，要用時再手動選；重開程式就回到麥克風＋雲端
+            self.source = "mic"
         self.to_notepad = bool(settings.get("to_notepad", False))
         self.notepad = NotepadWriter()
         self.lb_stop = threading.Event()
@@ -384,7 +385,7 @@ class Engine:
         self.live_on = bool(settings.get("live_caption", True))
         self.live_active = False  # 這一場錄音有沒有開即時字幕
         self.live = LiveCaption(LIVE_MODEL_DIR, self._live_text, self._live_note, log, postprocess._download)
-        self.engine = "cloud" if settings.get("engine") == "cloud" else "whisper"
+        self.engine = "cloud"     # 每次啟動都用雲端，不記住上次的選擇
         self.cloud = CloudSpeech(BROWSER_DIR, lambda text: self._live_text(text, None), log)
         self.cloud_id = None      # 這一場錄音的雲端辨識編號；None = 這一場用離線 Whisper
         self.using = "whisper"    # 這一場實際用的：cloud / whisper / switched(雲端失敗，已改用 Whisper)，給標題顯示
@@ -414,11 +415,11 @@ class Engine:
             self._save("source", code)
 
     def set_engine(self, code):
-        """錄音中不能換，下次開始錄音生效"""
+        """錄音中不能換，下次開始錄音生效；只到程式結束為止，重開又是雲端"""
         if self.recording or self.finishing or code == self.engine:
             return
         self.engine = code
-        self._save("engine", code)
+        log(f"engine = {code}")
         if code != "cloud":
             self.cloud.close()
         self.warm_up()
