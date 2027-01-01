@@ -64,7 +64,7 @@ START_KEY = "R"                 # Alt+R
 STOP_KEY = "X"                  # Alt+X
 PREVIEW_CHARS = 72              # 浮動視窗顯示最後幾個字
 HINT_MAX_CHARS = 200            # 詞庫提示最多幾個字；Whisper 的提示詞上限約 224 個 token，太長會被截掉
-__version__ = "0.8.3"
+__version__ = "0.8.4"
 APP_NAME = "VoiceToClipWhisper"
 MODEL_SIZE = "small"           # tiny / base / small / medium  (越大越準越慢)
 SR = 16000
@@ -75,6 +75,9 @@ CUT_GRACE_SEC = 5               # 時間到後最多再等幾秒，找安靜的�
 SLICE_SEC = 20                  # 錄音中滿幾秒後，找安靜瞬間把一小片送去背景轉寫(停止後只剩最後一小片要等)
 SLICE_MAX_SEC = 29              # 一小片最長幾秒就硬切；Whisper 以 30 秒為一個窗口，超過會多算一整窗、反而變慢
 NOTEPAD_SLICE_SEC = 8           # 「即時寫入記事本」開啟時改用較短的小片，文字較快出現(稍微犧牲準確度)
+MAX_COMPRESSION = 2.4          # Whisper 輸出的壓縮率超過此值 = 一直重複同樣的字，不可靠
+MIN_LOGPROB = -1.0             # Whisper 的平均信心低於此值 = 不可靠
+RETRY_PENALTY = 1.1            # 重聽時的重複懲罰，避免又陷入重複；第一次不用，以免影響正常的句子
 SOURCES = [("麥克風", "mic"), ("電腦播放的聲音 (喇叭輸出)", "loopback"),
            ("通話：麥克風＋電腦聲音 (LINE 等)", "call")]
 ENGINES = [("離線 Whisper (聲音不外傳)", "whisper"), ("雲端 Chrome (快，聲音會傳到 Google)", "cloud")]
@@ -343,6 +346,26 @@ def collapse_repeats(text):
     return _REPEAT_RE.sub(r"\1", text)
 
 
+def reuse_encoding(model):
+    """同一片聲音只編碼一次。faster-whisper 自動偵測語言時先編碼一次、轉文字時又編碼一次，不帶提示詞重聽時再兩次，
+    每次約 6 秒(2026-12-20 實測，small)。偵測語言用的特徵比轉文字多結尾一格(10 毫秒)，先去掉，兩次才會完全相同；
+    不能差一格也沿用：實測三分之一的片段文字會跟著變"""
+    encode, detect, last = model.encode, model.detect_language, [None, None]
+
+    def cached(features):
+        if last[0] is None or not np.array_equal(last[0], features):
+            last[:] = [None, None]           # 先放掉舊的，不要同時佔兩份記憶體
+            last[:] = [features.copy(), encode(features)]
+        return last[1]
+
+    def detect_language(features, **kw):
+        n = max(1, features.shape[-1] - 1)       # 整片都沒人講話時只有一格，去掉就空了、會出錯
+        return detect(features=features[..., :n], **kw)
+
+    model.encode, model.detect_language = cached, detect_language
+    return model
+
+
 class Engine:
     """錄音與轉寫分兩條執行緒同時進行：
     錄音執行緒 -> 每 chunk_min 分鐘把錄音存成 part_NNN.wav，接著錄下一段；
@@ -493,7 +516,7 @@ class Engine:
                 import types
                 sys.modules.setdefault("av", types.ModuleType("av"))
                 from faster_whisper import WhisperModel
-                self.model = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8")
+                self.model = reuse_encoding(WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8"))
                 log("model loaded")
                 ui_queue.put(("ready", None))
         return self.model
@@ -538,16 +561,20 @@ class Engine:
     def transcribe(self, audio):
         """回傳 (文字, [(開始秒, 結束秒, 句子), ...])，秒數相對於這片聲音的開頭"""
         prompt, base = self.whisper_prompt()
-        text, segments = self._transcribe(audio, prompt, base)
-        if not text and prompt:
-            # 實測：小聲的英文配上中文提示詞，可能整段被判成「沒說話」而回傳空白；不帶提示詞再試一次
-            text, segments = self._transcribe(audio, None, None)
-            if text:
-                log("empty with prompt, retried without prompt")
-        return text, segments
+        text, segments, score = self._transcribe(audio, prompt, base)
+        if score >= MIN_LOGPROB:
+            return text, segments
+        # 空白(小聲的英文配上中文提示詞，可能整段被判成「沒說話」)或一直重複：不帶提示詞、加上重複懲罰再聽一次。
+        # 換溫度重解沒有用：實測(2026-12-20 通話)22.8 秒的聲音每個溫度都一直重複，解碼 6 次、轉了 110 秒；
+        # 只拿掉提示詞也還是重複，收掉重複後只剩一句、後面的話都漏了。加上懲罰一次就轉出來
+        retry, retry_segments, retry_score = self._transcribe(audio, None, None, RETRY_PENALTY)
+        use = bool(retry) and retry_score >= score
+        log(f"retried without prompt: score {score:.2f} -> {retry_score:.2f}, {'used' if use else 'kept first'}")
+        return (retry, retry_segments) if use else (text, segments)
 
-    def _transcribe(self, audio, prompt, base):
-        """prompt：實際給 Whisper 的提示詞；base：只有範例句的部分，用來刪掉被照抄的提示詞。
+    def _transcribe(self, audio, prompt, base, penalty=1.0):
+        """回傳 (文字, 句子, 可靠度)。可靠度是最差那段的平均信心；空白或一直重複 = -inf。
+        prompt：實際給 Whisper 的提示詞；base：只有範例句的部分，用來刪掉被照抄的提示詞。
         詞庫的詞不能拿來刪：使用者真的說了「Column E」時要保留"""
         model = self.load_model()
         lang = None if self.lang == "auto" else self.lang.split("-")[0]
@@ -556,11 +583,9 @@ class Engine:
             language=lang,
             initial_prompt=prompt,
             beam_size=1,                # 5 較準但慢 2~3 倍；邊錄邊轉要跟得上錄音速度
-            # 不可固定成 0.0：輸出重複太嚴重(壓縮率 > 2.4)時，要靠提高 temperature 重新解碼，
-            # 否則會出現 "the 6th, the 6th, the 6th…" 這種無限重複的幻覺。
-            # 但最多只重解 2 次：實測(2026-11-10 會議)6 段重試讓 20 秒的聲音轉了 96～180 秒，整場拖慢 7 分鐘
-            temperature=[0.0, 0.4, 0.8],
-            compression_ratio_threshold=2.4,
+            temperature=0.0,            # 只解碼一次；輸出一直重複時由 transcribe() 重聽，不能拿掉那一步
+            repetition_penalty=penalty,
+            log_prob_threshold=MIN_LOGPROB,
             condition_on_previous_text=False,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 500},
@@ -569,7 +594,10 @@ class Engine:
         text = normalize_punct(collapse_repeats(self.join([x.text.strip() for x in segs]).strip()))
         segments = [(x.start, x.end, strip_prompt_echo(normalize_punct(collapse_repeats(x.text.strip())), base))
                     for x in segs]
-        return strip_prompt_echo(text, base), [x for x in segments if x[2]]
+        text = strip_prompt_echo(text, base)
+        looping = any(x.compression_ratio > MAX_COMPRESSION for x in segs)
+        score = min(x.avg_logprob for x in segs) if text and not looping else -math.inf
+        return text, [x for x in segments if x[2]], score
 
     # ---- 開始 / 停止 ----
     def toggle(self):
